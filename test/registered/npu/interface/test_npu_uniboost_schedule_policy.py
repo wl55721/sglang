@@ -148,7 +148,7 @@ def stream_generate_ttft(base_url: str, payload: dict) -> dict:
     return {"ttft": ttft, "total": total, "finish_reason": finish_reason}
 
 
-def run_mixed_burst(base_url: str, cold_prompt: str, num_hot: int = 8, rounds: int = 3):
+def run_mixed_burst(base_url: str, num_hot: int = 8, rounds: int = 3):
     """One round: a blocker request first occupies the only running slot
     (--max-running-requests 1), then a long cold prompt and `num_hot`
     cache-hot short requests are submitted while the blocker is still
@@ -159,7 +159,16 @@ def run_mixed_burst(base_url: str, cold_prompt: str, num_hot: int = 8, rounds: i
     cold/hot group actually queues. Under FCFS the cold prompt is admitted
     ahead of the hots (arrival order) and its full prefill delays every
     hot; under uniboost the boosted cache-hot requests are admitted first
-    and the cold prompt queues last. Returns (hot_ttfts, cold_ttfts)."""
+    and the cold prompt queues last. Returns (hot_ttfts, cold_ttfts).
+
+    The cold prompt is ROTATED per round (like the blocker): a repeated
+    identical cold prompt lands in the radix cache after round 1, its
+    uncached work collapses and it behaves as a cache-hot request under
+    BOTH policies -- the FCFS-vs-uniboost contrast would then survive only
+    in round 1, the pooled 24-sample median would reflect queue
+    serialization instead of the policy, and the measured improvement
+    collapses below the 20% bar (observed: 15.8% on A5).
+    """
     hot_ttfts, cold_ttfts = [], []
     for round_idx in range(rounds):
         # ignore_eos: the raw word-soup prompts sit on an EOS boundary whose
@@ -168,6 +177,7 @@ def run_mixed_burst(base_url: str, cold_prompt: str, num_hot: int = 8, rounds: i
         # which reads as "no token was streamed back". Forcing the full 8
         # tokens keeps TTFT measurable on every hardware path (finish_reason
         # becomes "length", which is accepted below).
+        cold_prompt = build_cold_prompt(seed=20260101 + round_idx)
         blocker_payload = {
             "text": build_cold_prompt(seed=1000 + round_idx),
             "sampling_params": {
@@ -230,7 +240,6 @@ class TestNPUUniboostSchedulePolicy(CustomTestCase):
     def setUpClass(cls):
         cls.base_url = DEFAULT_URL_FOR_TEST
         cls.model = LLAMA_3_2_1B_INSTRUCT_WEIGHTS_PATH
-        cls.cold_prompt = build_cold_prompt()
         # Capture server output for both launches so hardware-specific
         # failures (e.g. A5 with ASCEND_USE_FIA=1) are visible in CI logs.
         cls.fcfs_log = (
@@ -250,9 +259,7 @@ class TestNPUUniboostSchedulePolicy(CustomTestCase):
             other_args=FCFS_ARGS,
             return_stdout_stderr=cls.fcfs_log,
         )
-        cls.fcfs_hot_ttfts, cls.fcfs_cold_ttfts = run_mixed_burst(
-            cls.base_url, cls.cold_prompt
-        )
+        cls.fcfs_hot_ttfts, cls.fcfs_cold_ttfts = run_mixed_burst(cls.base_url)
         terminate_and_kill_process_tree(cls.process)
         cls.process = None
 
@@ -265,7 +272,7 @@ class TestNPUUniboostSchedulePolicy(CustomTestCase):
             return_stdout_stderr=cls.uniboost_log,
         )
         cls.uniboost_hot_ttfts, cls.uniboost_cold_ttfts = run_mixed_burst(
-            cls.base_url, cls.cold_prompt
+            cls.base_url
         )
 
     @classmethod
