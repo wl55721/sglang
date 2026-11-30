@@ -133,6 +133,10 @@ def stream_generate_ttft(base_url: str, payload: dict) -> dict:
             if body == b"[DONE]":
                 break
             chunk = json.loads(body)
+            if "error" in chunk:
+                # A mid-stream server error chunk carries no text/meta_info;
+                # surfacing it beats a bare "no token was streamed back".
+                raise AssertionError(f"server error chunk: {chunk['error']}")
             if chunk.get("text") and ttft is None:
                 ttft = time.perf_counter() - start
             meta = chunk.get("meta_info") or {}
@@ -158,14 +162,28 @@ def run_mixed_burst(base_url: str, cold_prompt: str, num_hot: int = 8, rounds: i
     and the cold prompt queues last. Returns (hot_ttfts, cold_ttfts)."""
     hot_ttfts, cold_ttfts = [], []
     for round_idx in range(rounds):
+        # ignore_eos: the raw word-soup prompts sit on an EOS boundary whose
+        # greedy numerics differ between attention paths (A3 non-FIA vs A5
+        # ASCEND_USE_FIA=1); an EOS-first token yields an empty stream text,
+        # which reads as "no token was streamed back". Forcing the full 8
+        # tokens keeps TTFT measurable on every hardware path (finish_reason
+        # becomes "length", which is accepted below).
         blocker_payload = {
             "text": build_cold_prompt(seed=1000 + round_idx),
-            "sampling_params": {"max_new_tokens": 8, "temperature": 0},
+            "sampling_params": {
+                "max_new_tokens": 8,
+                "temperature": 0,
+                "ignore_eos": True,
+            },
             "stream": True,
         }
         cold_payload = {
             "text": cold_prompt,
-            "sampling_params": {"max_new_tokens": 8, "temperature": 0},
+            "sampling_params": {
+                "max_new_tokens": 8,
+                "temperature": 0,
+                "ignore_eos": True,
+            },
             "stream": True,
         }
 
@@ -173,7 +191,11 @@ def run_mixed_burst(base_url: str, cold_prompt: str, num_hot: int = 8, rounds: i
             payload = {
                 "text": SHARED_PASSAGE
                 + f"\n\nQuestion {round_idx}-{i}: What invention carried market prices faster than any courier? Answer in one word.",
-                "sampling_params": {"max_new_tokens": 8, "temperature": 0},
+                "sampling_params": {
+                    "max_new_tokens": 8,
+                    "temperature": 0,
+                    "ignore_eos": True,
+                },
                 "stream": True,
             }
             return stream_generate_ttft(base_url, payload)
@@ -209,6 +231,16 @@ class TestNPUUniboostSchedulePolicy(CustomTestCase):
         cls.base_url = DEFAULT_URL_FOR_TEST
         cls.model = LLAMA_3_2_1B_INSTRUCT_WEIGHTS_PATH
         cls.cold_prompt = build_cold_prompt()
+        # Capture server output for both launches so hardware-specific
+        # failures (e.g. A5 with ASCEND_USE_FIA=1) are visible in CI logs.
+        cls.fcfs_log = (
+            open("./uniboost_fcfs_out_log.txt", "w+", encoding="utf-8"),
+            open("./uniboost_fcfs_err_log.txt", "w+", encoding="utf-8"),
+        )
+        cls.uniboost_log = (
+            open("./uniboost_uniboost_out_log.txt", "w+", encoding="utf-8"),
+            open("./uniboost_uniboost_err_log.txt", "w+", encoding="utf-8"),
+        )
 
         # 1) FCFS baseline
         cls.process = popen_launch_server(
@@ -216,6 +248,7 @@ class TestNPUUniboostSchedulePolicy(CustomTestCase):
             cls.base_url,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
             other_args=FCFS_ARGS,
+            return_stdout_stderr=cls.fcfs_log,
         )
         cls.fcfs_hot_ttfts, cls.fcfs_cold_ttfts = run_mixed_burst(
             cls.base_url, cls.cold_prompt
@@ -229,6 +262,7 @@ class TestNPUUniboostSchedulePolicy(CustomTestCase):
             cls.base_url,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
             other_args=UNIBOOST_ARGS,
+            return_stdout_stderr=cls.uniboost_log,
         )
         cls.uniboost_hot_ttfts, cls.uniboost_cold_ttfts = run_mixed_burst(
             cls.base_url, cls.cold_prompt
@@ -238,6 +272,8 @@ class TestNPUUniboostSchedulePolicy(CustomTestCase):
     def tearDownClass(cls):
         if hasattr(cls, "process") and cls.process:
             terminate_and_kill_process_tree(cls.process)
+        for handle in getattr(cls, "fcfs_log", ()) + getattr(cls, "uniboost_log", ()):
+            handle.close()
 
     def test_uniboost_config_active(self):
         """The running server must report the uniboost policy and gamma."""
