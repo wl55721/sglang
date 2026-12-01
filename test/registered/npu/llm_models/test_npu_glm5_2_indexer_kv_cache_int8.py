@@ -41,6 +41,8 @@ omitted from the launch args so prefill TTFT reflects the plain indexer path.
 import json
 import os
 import random
+import shutil
+import tempfile
 import time
 import unittest
 from statistics import median
@@ -161,6 +163,16 @@ def build_words(seed: int, num_words: int) -> str:
     return " ".join(rng.choice(_WORDS) for _ in range(num_words))
 
 
+def read_server_logs(*paths: str) -> str:
+    """Concatenate captured server stdout/stderr files into one string."""
+    texts = []
+    for path in paths:
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8", errors="replace") as f:
+                texts.append(f.read())
+    return "\n".join(texts)
+
+
 def stream_ttft(base_url: str, payload: dict) -> dict:
     """POST /generate with streaming; return TTFT, total latency, finish reason."""
     start = time.perf_counter()
@@ -254,6 +266,22 @@ class TestNPUGLM52IndexerKVCacheInt8(CustomTestCase):
 
     @classmethod
     def setUpClass(cls):
+        # Capture server stdout/stderr to files (tee'd to the console too).
+        # The NPU KV pool init prints one "Indexer K Cache type ..." line per
+        # rank (memory_pool_npu.py); the runtime-log test greps these files as
+        # direct evidence of which indexer K dtype the pool actually built.
+        cls.log_dir = tempfile.mkdtemp(prefix="indexer-int8-logs-")
+        cls.baseline_stdout_path = os.path.join(cls.log_dir, "baseline_stdout.log")
+        cls.baseline_stderr_path = os.path.join(cls.log_dir, "baseline_stderr.log")
+        cls.int8_stdout_path = os.path.join(cls.log_dir, "int8_stdout.log")
+        cls.int8_stderr_path = os.path.join(cls.log_dir, "int8_stderr.log")
+
+        def open_log(path: str):
+            return open(path, "w", encoding="utf-8")
+
+        cls.baseline_stdout_fh = open_log(cls.baseline_stdout_path)
+        cls.baseline_stderr_fh = open_log(cls.baseline_stderr_path)
+
         # 1) Baseline: legacy bf16 NPU lightning indexer (no flag).
         cls.base_url = "http://127.0.0.1:30000"
         cls.model = MODEL_PATH
@@ -263,6 +291,7 @@ class TestNPUGLM52IndexerKVCacheInt8(CustomTestCase):
             timeout=LAUNCH_TIMEOUT,
             other_args=BASE_ARGS,
             env=GLM_SINGLE_NODE_ENVS,
+            return_stdout_stderr=(cls.baseline_stdout_fh, cls.baseline_stderr_fh),
         )
         # Note: /get_server_info is deprecated, use /server_info instead.
         info = requests.get(cls.base_url + "/server_info", timeout=30).json()
@@ -281,6 +310,11 @@ class TestNPUGLM52IndexerKVCacheInt8(CustomTestCase):
             _TARGET_QUESTION_TOKENS, int(cls.baseline_max_total_num_tokens * 0.05)
         )
         if prefix_tokens < 32768:
+            # tearDownClass is skipped when setUpClass raises, so release the
+            # captured-log handles and the temp dir here first.
+            cls.baseline_stdout_fh.close()
+            cls.baseline_stderr_fh.close()
+            shutil.rmtree(cls.log_dir, ignore_errors=True)
             raise unittest.SkipTest(
                 f"KV pool too small for the shared-prefix probe: "
                 f"{cls.baseline_max_total_num_tokens} tokens "
@@ -306,14 +340,19 @@ class TestNPUGLM52IndexerKVCacheInt8(CustomTestCase):
         )
         terminate_and_kill_process_tree(cls.process)
         cls.process = None
+        cls.baseline_stdout_fh.close()
+        cls.baseline_stderr_fh.close()
 
         # 2) INT8 indexer cache recipe.
+        cls.int8_stdout_fh = open_log(cls.int8_stdout_path)
+        cls.int8_stderr_fh = open_log(cls.int8_stderr_path)
         cls.process = popen_launch_server(
             cls.model,
             cls.base_url,
             timeout=LAUNCH_TIMEOUT,
             other_args=INT8_ARGS,
             env=GLM_SINGLE_NODE_ENVS,
+            return_stdout_stderr=(cls.int8_stdout_fh, cls.int8_stderr_fh),
         )
         info = requests.get(cls.base_url + "/server_info", timeout=30).json()
         cls.int8_max_total_num_tokens = info["max_total_num_tokens"]
@@ -326,6 +365,15 @@ class TestNPUGLM52IndexerKVCacheInt8(CustomTestCase):
     def tearDownClass(cls):
         if hasattr(cls, "process") and cls.process:
             terminate_and_kill_process_tree(cls.process)
+        for fh in (
+            getattr(cls, "baseline_stdout_fh", None),
+            getattr(cls, "baseline_stderr_fh", None),
+            getattr(cls, "int8_stdout_fh", None),
+            getattr(cls, "int8_stderr_fh", None),
+        ):
+            if fh is not None and not fh.closed:
+                fh.close()
+        shutil.rmtree(getattr(cls, "log_dir", ""), ignore_errors=True)
 
     def test_int8_recipe_active(self):
         """The running server must report the requested indexer cache dtype."""
@@ -360,6 +408,39 @@ class TestNPUGLM52IndexerKVCacheInt8(CustomTestCase):
             f"INT8 indexer cache did not increase KV capacity: "
             f"{self.int8_max_total_num_tokens} vs baseline "
             f"{self.baseline_max_total_num_tokens}",
+        )
+
+    def test_indexer_int8_runtime_log(self):
+        """Direct runtime evidence the recipe took effect: the NPU KV pool
+        init log line "Indexer K Cache type ..." (memory_pool_npu.py, printed
+        per rank when the pool buffers are allocated) must report
+        torch.int8 + fp16 scale in the INT8 run, and must never appear in the
+        baseline run (which stays on the bf16 indexer). The baseline must
+        still contain the log line itself, proving the capture pipeline
+        worked and the assertion is not vacuously true.
+        """
+        baseline_logs = read_server_logs(
+            self.baseline_stdout_path, self.baseline_stderr_path
+        )
+        self.assertIn(
+            "Indexer K Cache type",
+            baseline_logs,
+            "baseline server log is missing the pool-init log line; "
+            "the log capture pipeline itself is broken",
+        )
+        self.assertNotIn(
+            "Indexer K Cache type torch.int8",
+            baseline_logs,
+            "baseline (no --indexer-kv-cache-dtype) unexpectedly built an "
+            "int8 indexer K buffer",
+        )
+
+        int8_logs = read_server_logs(self.int8_stdout_path, self.int8_stderr_path)
+        self.assertIn(
+            "Indexer K Cache type torch.int8 scale type torch.float16",
+            int8_logs,
+            "INT8 server log never reports the int8 indexer K buffer; the "
+            "recipe was accepted as an arg but never consumed by the pool",
         )
 
     def test_long_prefill_ttft_no_regression(self):
