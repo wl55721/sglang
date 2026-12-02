@@ -79,21 +79,27 @@ class TestNPULayerNormSPMinTokens(CustomTestCase):
     model = QWEN3_8B_WEIGHTS_PATH
     base_url = DEFAULT_URL_FOR_TEST
 
-    def _launch(self, other_args):
+    @staticmethod
+    def _make_log_files():
         stdout_file = tempfile.NamedTemporaryFile(
             mode="w+", buffering=1, encoding="utf-8", delete=False
         )
         stderr_file = tempfile.NamedTemporaryFile(
             mode="w+", buffering=1, encoding="utf-8", delete=False
         )
-        process = popen_launch_server(
+        return stdout_file, stderr_file
+
+    def _launch(self, other_args, stdout_file, stderr_file):
+        # Files are created by the caller and kept there: a failed launch
+        # (e.g. a rejected startup) raises inside popen_launch_server, and the
+        # caller must still be able to read the captured logs.
+        return popen_launch_server(
             self.model,
             self.base_url,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
             other_args=list(other_args),
             return_stdout_stderr=(stdout_file, stderr_file),
         )
-        return process, stdout_file, stderr_file
 
     @staticmethod
     def _read_log(stdout_file, stderr_file):
@@ -104,38 +110,41 @@ class TestNPULayerNormSPMinTokens(CustomTestCase):
     def test_min_tokens_requires_layernorm_sp(self):
         # Startup must fail fast with the exact validation message, proving the
         # resolution hook validates the threshold even without SP.
-        stdout_file = stderr_file = None
+        stdout_file, stderr_file = self._make_log_files()
         process = None
         server_rejected = False
         try:
-            process, stdout_file, stderr_file = self._launch(
-                ["--layernorm-sp-min-tokens", str(SP_MIN_TOKENS_VALUE)]
-                + NPU_COMMON_ARGS
+            try:
+                process = self._launch(
+                    ["--layernorm-sp-min-tokens", str(SP_MIN_TOKENS_VALUE)]
+                    + NPU_COMMON_ARGS,
+                    stdout_file,
+                    stderr_file,
+                )
+            except Exception:
+                server_rejected = True
+            self.assertTrue(
+                server_rejected,
+                "server must reject --layernorm-sp-min-tokens without "
+                "--enable-layernorm-sp",
             )
-        except Exception:
-            server_rejected = True
+            self.assertIn(
+                NEGATIVE_VALIDATION_MSG,
+                self._read_log(stdout_file, stderr_file),
+                "startup failure did not mention the "
+                "--layernorm-sp-min-tokens validation rule",
+            )
         finally:
             if process is not None:
                 terminate_and_kill_process_tree(process)
-        self.assertTrue(
-            server_rejected,
-            "server must reject --layernorm-sp-min-tokens without "
-            "--enable-layernorm-sp",
-        )
-        self.assertIn(
-            NEGATIVE_VALIDATION_MSG,
-            self._read_log(stdout_file, stderr_file),
-            "startup failure did not mention the "
-            "--layernorm-sp-min-tokens validation rule",
-        )
-        for f in (stdout_file, stderr_file):
-            if f is not None:
+            for f in (stdout_file, stderr_file):
                 f.close()
                 os.unlink(f.name)
 
     def test_sp_min_tokens_engaged(self):
-        process, stdout_file, stderr_file = self._launch(
-            NPU_COMMON_ARGS + SP_MIN_TOKENS_ARGS
+        stdout_file, stderr_file = self._make_log_files()
+        process = self._launch(
+            NPU_COMMON_ARGS + SP_MIN_TOKENS_ARGS, stdout_file, stderr_file
         )
         try:
             url = urlparse(self.base_url)
