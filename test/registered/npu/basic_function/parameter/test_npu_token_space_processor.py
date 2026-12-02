@@ -16,7 +16,9 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_npu_ci(est_time=800, suite="full-test-4-npu-a3", nightly=True)
+# tp=1 (no --tp-size): Qwen3-VL-4B fits on a single A3 card, so the test
+# belongs to the 1-card suite tier; the tier number is the card count.
+register_npu_ci(est_time=800, suite="full-test-1-npu-a3", nightly=True)
 
 # The launcher logs the resolved ServerArgs as a dict
 # ("server_args={'enable_token_space_processor': True, ...}", see
