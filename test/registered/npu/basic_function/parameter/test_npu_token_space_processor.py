@@ -18,9 +18,12 @@ from sglang.test.test_utils import (
 
 register_npu_ci(est_time=800, suite="full-test-4-npu-a3", nightly=True)
 
-# The launcher dumps the full ServerArgs at startup; this flag being True there
-# proves the parameter was parsed and is active in the running server.
-FLAG_MARKER = "enable_token_space_processor=True"
+# The launcher logs the resolved ServerArgs as a dict
+# ("server_args={'enable_token_space_processor': True, ...}", see
+# _server_args_for_logging); match the field name only so the check survives
+# repr-format changes. The authoritative True-value assertion is the
+# /server_info check below.
+FLAG_MARKER = "enable_token_space_processor"
 
 # Qwen3-VL is in the token-space registry
 # (sglang/srt/multimodal/token_space_mm_process/models/qwen_vl.py), so with the
