@@ -53,11 +53,14 @@ NPU_COMMON_ARGS = [
 
 # Graphs are disabled so any threshold value is valid (the captured-bucket
 # constraint in validate_layernorm_sp_min_tokens applies to graph buckets only).
+# --disable-cuda-graph is no longer a CLI arg (no_cli=True); the CLI now takes
+# the per-phase flags.
 SP_MIN_TOKENS_ARGS = [
     "--enable-layernorm-sp",
     "--layernorm-sp-min-tokens",
     str(SP_MIN_TOKENS_VALUE),
-    "--disable-cuda-graph",
+    "--disable-prefill-cuda-graph",
+    "--disable-decode-cuda-graph",
     "--mem-fraction-static",
     "0.8",
 ]
