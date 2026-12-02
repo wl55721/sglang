@@ -35,6 +35,7 @@ nothing in this module executes.
 
 from __future__ import annotations
 
+import logging
 from typing import Callable, Optional
 
 import torch
@@ -44,6 +45,8 @@ from sglang.srt.runtime_context import get_flags, get_forward, get_parallel
 from sglang.srt.utils import is_npu
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import get_device
+
+logger = logging.getLogger(__name__)
 
 # Architectures whose decoder layers route attention/MLP through
 # layer boundaries with the standard participant linears, and for which SP
@@ -81,6 +84,13 @@ def initialize_layernorm_sp(*, model_config) -> None:
         and architecture in SP_SUPPORTED_ARCHITECTURES
     )
     get_flags().sp.enabled = enabled
+    if enabled:
+        logger.info(
+            "LayerNorm sequence parallelism (SP) ENABLED for architecture=%s, "
+            "layernorm_sp_min_tokens=%d",
+            architecture,
+            get_parallel().layernorm_sp_min_tokens,
+        )
 
 
 def layernorm_sp_enabled() -> bool:
