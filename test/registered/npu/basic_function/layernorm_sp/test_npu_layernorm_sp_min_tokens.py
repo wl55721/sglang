@@ -198,7 +198,9 @@ class TestNPULayerNormSPMinTokens(CustomTestCase):
                 num_questions=200,
                 max_new_tokens=512,
                 parallel=64,
-                host=f"http://{url.hostname}",
+                # Plain hostname: NetworkAddress.to_url prepends the scheme
+                # itself; a "http://" prefix here yields a malformed URL.
+                host=url.hostname,
                 port=int(url.port),
             )
             metrics = run_eval_few_shot_gsm8k(args)
