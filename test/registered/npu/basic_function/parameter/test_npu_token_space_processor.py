@@ -171,14 +171,18 @@ class TestNPUTokenSpaceProcessor(CustomTestCase):
             )
             token_space_outputs = self._run_prompts(image_b64_list)
 
-            # Belt-and-braces: the startup log echoes the flag too, and no
-            # token-space registry load error was printed.
+            # Belt-and-braces: the startup log echoes the flag too, and the
+            # token-space registry loaded the qwen_vl module. Note: several
+            # benign module scanners (models registry, mm processors, dllm)
+            # emit "Ignore import error when loading" for unrelated modules
+            # with missing optional deps, so the check targets the token-space
+            # models package specifically; a broken load would name it.
             server_log = self._read_log(out_log_file, err_log_file)
             self.assertIn(FLAG_MARKER, server_log)
             self.assertNotIn(
-                "Ignore import error when loading",
+                "token_space_mm_process.models",
                 server_log,
-                "token-space strategy registry failed to load model modules",
+                "token-space strategy registry failed to load the qwen_vl module",
             )
 
             # Functional parity: both routes must produce identical outputs.
