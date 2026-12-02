@@ -1,11 +1,14 @@
 import os
 import tempfile
 import unittest
+from types import SimpleNamespace
+from urllib.parse import urlparse
 
 import requests
 
 from sglang.test.ascend.test_ascend_utils import QWEN3_8B_WEIGHTS_PATH
 from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.few_shot_gsm8k import run_eval as run_eval_few_shot_gsm8k
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
@@ -14,19 +17,27 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_npu_ci(est_time=500, suite="full-test-2-npu-a3", nightly=True)
+register_npu_ci(est_time=700, suite="full-test-2-npu-a3", nightly=True)
 
 # Marker printed by sglang.srt.layers.layernorm_sp.initialize_layernorm_sp.
 # Accuracy alone cannot prove the feature ran, so the test asserts this line
 # (which also echoes the --layernorm-sp-min-tokens value) appears in the log.
 SP_ENABLED_MARKER = "LayerNorm sequence parallelism (SP) ENABLED"
-SP_MIN_TOKENS_MARKER = "layernorm_sp_min_tokens=4096"
+SP_MIN_TOKENS_MARKER = "layernorm_sp_min_tokens=256"
 
 # Without --enable-layernorm-sp, setting the threshold must be rejected at
 # startup by the resolution hook (arg_groups/layernorm_sp_hook.py).
 NEGATIVE_VALIDATION_MSG = (
     "--layernorm-sp-min-tokens requires --enable-layernorm-sp."
 )
+
+# Threshold sized so that a 5-shot GSM8K prompt (~1k tokens) and the long
+# synthetic prompt (~6k tokens) exceed it (SP path), while the short sanity
+# prompt (~10 tokens) stays at or below it (replicated path).
+SP_MIN_TOKENS_VALUE = 256
+
+# GSM8K accuracy floor; the Qwen3-8B bf16 tp=2 non-SP baseline is well above.
+GSM8K_ACCURACY = 0.85
 
 NPU_COMMON_ARGS = [
     "--trust-remote-code",
@@ -45,7 +56,7 @@ NPU_COMMON_ARGS = [
 SP_MIN_TOKENS_ARGS = [
     "--enable-layernorm-sp",
     "--layernorm-sp-min-tokens",
-    "4096",
+    str(SP_MIN_TOKENS_VALUE),
     "--disable-cuda-graph",
     "--mem-fraction-static",
     "0.8",
@@ -54,8 +65,9 @@ SP_MIN_TOKENS_ARGS = [
 
 class TestNPULayerNormSPMinTokens(CustomTestCase):
     """Testcase: Verify --layernorm-sp-min-tokens is parsed, validated, and
-    reaches the SP runtime on NPU/Ascend, with SP engaged above the threshold
-    and the replicated path still serving at or below it.
+    reaches the SP runtime on NPU/Ascend: the replicated path serves below the
+    threshold, the SP path serves above it, and GSM8K accuracy holds with the
+    threshold enabled.
 
     [Test Category] Parameter
     [Test Target] --layernorm-sp-min-tokens
@@ -94,7 +106,8 @@ class TestNPULayerNormSPMinTokens(CustomTestCase):
         server_rejected = False
         try:
             process, stdout_file, stderr_file = self._launch(
-                ["--layernorm-sp-min-tokens", "4096"] + NPU_COMMON_ARGS
+                ["--layernorm-sp-min-tokens", str(SP_MIN_TOKENS_VALUE)]
+                + NPU_COMMON_ARGS
             )
         except Exception:
             server_rejected = True
@@ -122,7 +135,9 @@ class TestNPULayerNormSPMinTokens(CustomTestCase):
             NPU_COMMON_ARGS + SP_MIN_TOKENS_ARGS
         )
         try:
-            # A short extend (~10 tokens <= 4096) takes the replicated path.
+            url = urlparse(self.base_url)
+
+            # A short extend (~10 tokens <= threshold) takes the replicated path.
             short_resp = requests.post(
                 f"{self.base_url}/generate",
                 json={
@@ -133,8 +148,8 @@ class TestNPULayerNormSPMinTokens(CustomTestCase):
             self.assertEqual(short_resp.status_code, 200)
             self.assertTrue(short_resp.json()["text"].strip())
 
-            # A long extend (~6k tokens > 4096) exceeds the threshold and takes
-            # the SP path (entry scatter + per-layer g/g-bar + exit gather).
+            # A long extend (~6k tokens > threshold) takes the SP path (entry
+            # scatter + per-layer g/g-bar + exit gather).
             long_prompt = "The quick brown fox jumps over the lazy dog. " * 1200
             long_resp = requests.post(
                 f"{self.base_url}/generate",
@@ -160,6 +175,26 @@ class TestNPULayerNormSPMinTokens(CustomTestCase):
                 server_log,
                 "server log missing layernorm_sp_min_tokens value; "
                 "--layernorm-sp-min-tokens likely did not take effect",
+            )
+
+            # Functional correctness: 5-shot GSM8K prompts (~1k tokens) all
+            # exceed the threshold, so the SP path carries the whole eval; a
+            # broken scatter/gather corrupts hidden states and tanks accuracy.
+            args = SimpleNamespace(
+                num_shots=5,
+                data_path=None,
+                num_questions=200,
+                max_new_tokens=512,
+                parallel=64,
+                host=f"http://{url.hostname}",
+                port=int(url.port),
+            )
+            metrics = run_eval_few_shot_gsm8k(args)
+            self.assertGreaterEqual(
+                metrics["accuracy"],
+                GSM8K_ACCURACY,
+                f"GSM8K accuracy {metrics['accuracy']} below {GSM8K_ACCURACY} "
+                "with --layernorm-sp-min-tokens enabled",
             )
         finally:
             terminate_and_kill_process_tree(process)
