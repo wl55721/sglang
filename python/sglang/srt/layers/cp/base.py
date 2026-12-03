@@ -262,6 +262,10 @@ def register_cp_kv_layout(
     kind: ContextParallelStrategyKind,
 ) -> None:
     """Register a KV layout factory for its compatible compute kind."""
+    if name in _REGISTERED_CP_KV_LAYOUTS:
+        # Platform modules import once per process, but a defensive no-op
+        # keeps a double registration from extending the CLI choices twice.
+        return
     _REGISTERED_CP_KV_LAYOUTS[name] = (factory, kind)
     add_cp_kv_layout_choices([name])
 

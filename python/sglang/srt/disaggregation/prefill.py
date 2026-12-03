@@ -76,8 +76,6 @@ from sglang.srt.disaggregation.utils import (
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
-from sglang.srt.layers.cp.base import is_cp_sharded_padded
-from sglang.srt.layers.cp.utils import get_cp_sharded_padded_cache_transfer_indices
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
@@ -2211,12 +2209,12 @@ class SchedulerDisaggregationPrefillMixin:
             raw_kv_indices = self.req_to_token_pool.req_to_token[
                 req.kv.req_pool_idx, seg_start:seg_end
             ]
-            # Unified memory: req_to_token holds VIRTUAL ids; the transfer needs
-            # physical ones. Per segment, since each is its own gather.
-            if is_cp_sharded_padded():
-                raw_kv_indices = get_cp_sharded_padded_cache_transfer_indices(
-                    raw_kv_indices
-                )
+            # A sharded --cp-kv-layout leaves the VIRTUAL ids here on purpose:
+            # the transfer filter in conn.py maps each virtual page l (owned
+            # by CP rank (l-1) % c) to this rank's local page ceil(l/c) and
+            # keeps the full-range positions. Projecting first would alias
+            # other ranks' pages onto local rows and lose the ownership bit.
+            # Unified-memory virtual pools still translate below.
             kv_indices = (
                 self.token_to_kv_pool_allocator.translate_kv_indices_for_transfer(
                     raw_kv_indices
