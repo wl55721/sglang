@@ -184,6 +184,29 @@ def handle_context_parallelism(server_args: Any):
             "and padded, which --enable-unified-memory does not support; "
             "drop one of them."
         )
+    if is_cp_sharded_padded():
+        # A sharded layout keeps only each rank's stripe of every page group
+        # in the local pool, so any process that decodes locally reads holes.
+        # PD prefill workers only ever extend, and the decode side receives
+        # the full gathered KV over the transfer backend.
+        if cfg.disaggregation_mode != "prefill":
+            raise ValueError(
+                f"--cp-kv-layout {cfg.cp_kv_layout} is only supported on PD "
+                "prefill workers (--disaggregation-mode prefill): a sharded "
+                "pool cannot serve local decode."
+            )
+        if cfg.disaggregation_transfer_backend != "mooncake":
+            raise ValueError(
+                f"--cp-kv-layout {cfg.cp_kv_layout} on NPU requires "
+                "--disaggregation-transfer-backend mooncake; got "
+                f"{cfg.disaggregation_transfer_backend!r}."
+            )
+        if envs.SGLANG_DISAGG_STAGING_BUFFER.get():
+            raise ValueError(
+                f"--cp-kv-layout {cfg.cp_kv_layout} sends sparse page "
+                "positions, which the SGLANG_DISAGG_STAGING_BUFFER staging "
+                "ring's contiguous chunk layout cannot carry."
+            )
 
 
 def handle_shared_experts_tp(server_args: Any):

@@ -424,6 +424,12 @@ class CommonKVManager(BaseKVManager):
         cp_sharded_prefill = self.attn_cp_size > 1 and (
             self.is_hybrid_mla_backend or get_parallel().enable_dsa_cache_layer_split
         )
+        # A sharded --cp-kv-layout keeps one stripe of every page group per
+        # CP rank, so no rank's pool holds a full page: every rank sends its
+        # own pages (the send filter maps them), and none is a dummy.
+        self.cp_sharded_kv_layout = (
+            self.attn_cp_size > 1 and get_parallel().cp_kv_layout is not None
+        )
 
         hybrid_decode_pulls_all_ranks = (
             self.is_hybrid_mla_backend
@@ -433,12 +439,15 @@ class CommonKVManager(BaseKVManager):
         # state and linear-attention head shard r. It transfers as TP rank r of
         # a CP-1 prefill (see register_to_bootstrap), not as a CP replica.
         cp_tp_group_sharing = parallel.enable_cp_tp_group_sharing
-        self.enable_all_cp_ranks_for_transfer = not cp_tp_group_sharing and (
-            envs.SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER.get()
-            or cp_sharded_prefill
-            or hybrid_decode_pulls_all_ranks
-            # No sharded rank holds a full page, so every CP rank sends.
-            or self.kv_shard_size > 1
+        self.enable_all_cp_ranks_for_transfer = self.cp_sharded_kv_layout or (
+            not cp_tp_group_sharing
+            and (
+                envs.SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER.get()
+                or cp_sharded_prefill
+                or hybrid_decode_pulls_all_ranks
+                # No sharded rank holds a full page, so every CP rank sends.
+                or self.kv_shard_size > 1
+            )
         )
         # QSA state is whole or head-sharded on each rank. DSA indexer pages
         # instead need every owner, even when CP and TP share a group.
@@ -2620,6 +2629,23 @@ class CommonKVSender(BaseKVSender):
                 shard_size=self.kv_mgr.kv_shard_size,
             )
             # Like the scheduler, skip a non-final chunk with nothing to send.
+            if len(kv_indices) == 0 and not is_last_chunk:
+                return kv_indices, index_slice, is_last_chunk, True
+        elif self.kv_mgr.cp_sharded_kv_layout:
+            # A sharded --cp-kv-layout leaves VIRTUAL 1-based page ids in
+            # kv_indices (see disaggregation/prefill.py): page l lives on CP
+            # rank (l-1) % c at local 1-based page ceil(l/c). Keep only this
+            # rank's pages and the full-range positions the decode side
+            # indexes dst_kv_indices with.
+            logical = np.asarray(kv_indices, dtype=np.int64) - 1
+            local_pages, positions = filter_kv_indices_for_shard_rank(
+                kv_indices=logical,
+                index_slice=index_slice,
+                shard_rank=self.kv_mgr.attn_cp_rank,
+                shard_size=self.kv_mgr.attn_cp_size,
+            )
+            kv_indices = (local_pages + 1).astype(np.int32)
+            index_slice = positions
             if len(kv_indices) == 0 and not is_last_chunk:
                 return kv_indices, index_slice, is_last_chunk, True
         elif (

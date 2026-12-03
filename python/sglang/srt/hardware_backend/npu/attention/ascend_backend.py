@@ -47,7 +47,11 @@ from sglang.srt.layers.attention.dsa.utils import (
     dsa_use_prefill_cp,
     is_dsa_enable_prefill_cp,
 )
-from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
+from sglang.srt.layers.cp.base import (
+    CPAttentionBackendKind,
+    get_cp_strategy,
+    is_cp_sharded_padded,
+)
 from sglang.srt.layers.dcp.comm import all_gather_kv_cache_for_dcp
 from sglang.srt.layers.dcp.layout import get_dcp_chain_spec_lens, get_dcp_lens
 from sglang.srt.layers.radix_attention import AttentionType
@@ -2107,6 +2111,76 @@ class AscendAttnBackend(AttentionBackend):
             rope_head_dim=self.qk_rope_head_dim,
         )
 
+    def _cp_sharded_gather_read(
+        self,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        cp_strategy,
+    ):
+        """Rebuild the full-sequence paged KV view from the rank-local stripes.
+
+        Under a sharded ``--cp-kv-layout`` the local pool holds only this
+        rank's page of every logical page group. Column ``j`` of a request's
+        virtual page table (``block_tables``) is logical page ``j``: it
+        belongs to CP rank ``j % c`` at that rank's ``j // c``-th owned slot,
+        at 1-based local physical page ``ceil(l_j / c)``. Each rank reads
+        its stripe pages, the stripes are all-gathered into one scratch, and
+        the rewritten block table points logical page ``j`` at scratch row
+        ``(j % c) * (bs * max_slots) + i * max_slots + j // c``. The per-
+        request KV lengths are untouched, so the FIA call geometry is the
+        same as the non-sharded path.
+        """
+        p = self.page_size
+        c = cp_strategy.cp_size
+        rank = cp_strategy.cp_rank
+        bt = self.forward_metadata.block_tables
+        bs, width = bt.shape
+        device = bt.device
+
+        seq_lens = forward_batch.seq_lens[:bs].to(torch.int64)
+        pages = (seq_lens + p - 1) // p
+        max_slots = max(int((int(pages.max()) + c - 1) // c), 1)
+
+        # This rank's local physical page per group (0 = the trash page for
+        # groups it owns no page of); null table entries project to 0 too.
+        page_ids = (bt.to(torch.int64) + c - 1) // c
+        my_cols = torch.arange(max_slots, device=device) * c + rank
+        valid = my_cols[None, :].expand(bs, -1) < pages[:, None]
+        gather_cols = torch.where(valid, my_cols[None, :].expand(bs, -1), 0)
+        my_pages = torch.where(
+            valid, page_ids.gather(1, gather_cols), torch.zeros_like(page_ids[:, 0:1])
+        ).expand(bs, max_slots)
+
+        k_paged = k_cache.view(-1, p, layer.tp_k_head_num * layer.qk_head_dim)
+        v_paged = v_cache.view(-1, p, layer.tp_v_head_num * layer.v_head_dim)
+        local_k = k_paged[my_pages.reshape(-1)].view(bs, max_slots, p, -1)
+        local_v = v_paged[my_pages.reshape(-1)].view(bs, max_slots, p, -1)
+
+        gathered_k = torch.empty(
+            c * local_k.numel(), dtype=k_cache.dtype, device=device
+        )
+        gathered_v = torch.empty(
+            c * local_v.numel(), dtype=v_cache.dtype, device=device
+        )
+        cp_group = get_parallel().attn_cp_group
+        cp_group.all_gather_into_tensor(gathered_k, local_k.reshape(-1))
+        cp_group.all_gather_into_tensor(gathered_v, local_v.reshape(-1))
+
+        k_scratch = gathered_k.view(c * bs * max_slots, p, -1)
+        v_scratch = gathered_v.view(c * bs * max_slots, p, -1)
+
+        cols = torch.arange(width, device=device)
+        rows = torch.arange(bs, device=device)
+        pos = ((cols % c)[None, :] * bs + rows[:, None]) * max_slots + (cols // c)[
+            None, :
+        ]
+        new_bt = torch.where(
+            cols[None, :] < pages[:, None], pos, torch.zeros_like(pos)
+        )
+        return k_scratch, v_scratch, new_bt.to(bt.dtype)
+
     def do_cp_attn_fia(
         self,
         q: torch.Tensor,
@@ -2119,7 +2193,9 @@ class AscendAttnBackend(AttentionBackend):
 
         Uses npu_fused_infer_attention_score with paged KV cache (block_table).
         The KV cache must already contain the full gathered sequence
-        (written by _cp_allgather_and_save_kv_npu before this call).
+        (written by _cp_allgather_and_save_kv_npu before this call); under a
+        sharded ``--cp-kv-layout`` each rank stores only its stripe, and the
+        full view is rebuilt per layer by ``_cp_sharded_gather_read``.
 
         Token slicing into the prev/next zigzag chunks, pad-row trimming and
         pad-row re-appending are owned by the CP-v2 strategy
@@ -2128,22 +2204,33 @@ class AscendAttnBackend(AttentionBackend):
         ``CPAttentionBackendKind.FLASH_ATTENTION`` because FIA uses the same
         two-call (prev + next) dispatch convention.
         """
+        cp_strategy = get_cp_strategy()
+        assert cp_strategy is not None
+        sharded_view = None
+        if is_cp_sharded_padded():
+            sharded_view = self._cp_sharded_gather_read(
+                k_cache, v_cache, layer, forward_batch, cp_strategy
+            )
 
         def _fia_cp_attn(q_chunk, cu_seqlens_q_cp, cache_seqlens_cp, max_seqlen_q_cp):
             # The strategy passes cu_seqlens_q (with a leading 0) and plain KV
             # lengths as int32 tensors; FIA wants cumulative query lengths
             # (no leading 0) and KV lengths as Python lists.
-            k_cache_paged = k_cache.view(
-                -1, self.page_size, layer.tp_k_head_num * layer.qk_head_dim
-            )
-            v_cache_paged = v_cache.view(
-                -1, self.page_size, layer.tp_v_head_num * layer.v_head_dim
-            )
+            if sharded_view is not None:
+                k_cache_paged, v_cache_paged, block_table = sharded_view
+            else:
+                k_cache_paged = k_cache.view(
+                    -1, self.page_size, layer.tp_k_head_num * layer.qk_head_dim
+                )
+                v_cache_paged = v_cache.view(
+                    -1, self.page_size, layer.tp_v_head_num * layer.v_head_dim
+                )
+                block_table = self.forward_metadata.block_tables
             return torch_npu.npu_fused_infer_attention_score(
                 query=q_chunk.contiguous(),
                 key=k_cache_paged,
                 value=v_cache_paged,
-                block_table=self.forward_metadata.block_tables,
+                block_table=block_table,
                 block_size=self.page_size,
                 num_heads=layer.tp_q_head_num,
                 num_key_value_heads=layer.tp_k_head_num,
@@ -2156,8 +2243,6 @@ class AscendAttnBackend(AttentionBackend):
                 actual_seq_lengths_kv=cache_seqlens_cp.tolist(),
             )[0]
 
-        cp_strategy = get_cp_strategy()
-        assert cp_strategy is not None
         q_cp = q.contiguous().view(-1, layer.tp_q_head_num, layer.qk_head_dim)
         attn_out = cp_strategy.run_attention(
             q_cp,
@@ -2527,6 +2612,11 @@ class AscendAttnBackend(AttentionBackend):
             v_cache = self.token_to_kv_pool.get_value_buffer(layer.layer_id)
 
             if self.use_quant_flash_attn:
+                if is_cp_mode and is_cp_sharded_padded():
+                    raise NotImplementedError(
+                        "A sharded --cp-kv-layout does not support the quant "
+                        "flash attention prefill path."
+                    )
                 num_token_padding = q.shape[0]
                 query = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
                 query = query[: forward_batch.global_num_token_non_padded_cpu]
@@ -2584,6 +2674,11 @@ class AscendAttnBackend(AttentionBackend):
                 return attn_output
 
             if sinks is not None or (self._is_swa_layer(layer) and self.use_fia):
+                if is_cp_mode and is_cp_sharded_padded():
+                    raise NotImplementedError(
+                        "A sharded --cp-kv-layout does not support the "
+                        "attention-sinks / SWA prefill path."
+                    )
                 # Use SWA block tables if hybrid SWA is enabled for this layer
                 if self._is_swa_layer(layer):
                     block_tables = self.forward_metadata.block_tables_swa
