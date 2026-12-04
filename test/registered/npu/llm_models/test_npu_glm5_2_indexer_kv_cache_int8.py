@@ -26,6 +26,12 @@ twice: once without the flag (legacy bf16 indexer path) and once with
    pre-tokenized input_ids so server-side tokenization does not dilute the
    measured ratio; each measured request prefills only the question while
    the indexer scores it against ~190k cached KV.
+3. Path: a CPU-activity profile of one short generation per run records the
+   indexer op actually called at every forward: npu_quant_lightning_indexer
+   in the INT8 run (and never in the baseline run), plain
+   npu_lightning_indexer in the baseline run. This is one layer deeper
+   than the pool-init log line: the pool being built int8 does not by
+   itself prove the per-forward scoring really runs the quant op.
 
 Note: PR #42224 was authored against GLM5.2-w4a8-int; the GLM-5.3-w8a8
 checkpoint was measured NOT to work with the recipe on A3 (first-prefill
@@ -38,6 +44,8 @@ omitted from the launch args so prefill TTFT reflects the plain indexer path.
 [Test Target] --indexer-kv-cache-dtype int8
 """
 
+import glob
+import gzip
 import json
 import os
 import random
@@ -60,7 +68,7 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_npu_ci(est_time=2400, suite="full-test-16-npu-a3", nightly=True)
+register_npu_ci(est_time=2700, suite="full-test-16-npu-a3", nightly=True)
 
 MODEL_PATH = GLM_5_2_W4A8_MODEL_PATH
 # Single-node A3 recipe (--tp-size 16, one node = 8 physical cards / 16
@@ -171,6 +179,66 @@ def read_server_logs(*paths: str) -> str:
             with open(path, encoding="utf-8", errors="replace") as f:
                 texts.append(f.read())
     return "\n".join(texts)
+
+
+def _read_trace_text(path: str) -> str:
+    """Read one profiler trace file, sniffing the gzip magic for .gz variants."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    if raw[:2] == b"\x1f\x8b":
+        raw = gzip.decompress(raw)
+    return raw.decode("utf-8", errors="replace")
+
+
+def _normalize_trace(text: str) -> str:
+    """Lowercase and strip underscores so one needle matches both the torch
+    op spelling (npu_quant_lightning_indexer) and the CANN aclnn spelling
+    (aclnnQuantLightningIndexer)."""
+    return text.lower().replace("_", "")
+
+
+def profile_indexer_op_names(base_url: str, profile_dir: str) -> str:
+    """Profile one short generation and return the concatenated raw trace
+    text from all per-rank trace files.
+
+    CPU-only activities are sufficient: the torch-op-level events
+    (npu_lightning_indexer vs npu_quant_lightning_indexer) are recorded on
+    the host side. The profiled request is a tiny plain-text generation, so
+    the trace stays small even at tp16, and the capture runs strictly AFTER
+    the TTFT measurement phase so the profiler overhead never pollutes the
+    measured numbers.
+    """
+    os.makedirs(profile_dir, exist_ok=True)
+    resp = requests.post(
+        base_url + "/start_profile",
+        json={"output_dir": profile_dir, "activities": ["CPU"]},
+        timeout=120,
+    )
+    resp.raise_for_status()
+    # One short generation: its prefill step calls the per-layer lightning
+    # indexer op -- the exact call site this test discriminates on.
+    resp = requests.post(
+        base_url + "/generate",
+        json={
+            "text": "The capital of France is",
+            "sampling_params": {"max_new_tokens": 8, "temperature": 0},
+        },
+        timeout=120,
+    )
+    resp.raise_for_status()
+    resp = requests.post(base_url + "/stop_profile", timeout=600)
+    resp.raise_for_status()
+    # Traces are flushed asynchronously after /stop_profile acks; wait for
+    # the per-rank files (<profile_id>-TP-<rank>...trace.json[.gz]).
+    deadline = time.monotonic() + 300
+    files = []
+    while time.monotonic() < deadline:
+        files = sorted(glob.glob(os.path.join(profile_dir, "*trace.json*")))
+        if files:
+            break
+        time.sleep(2)
+    assert files, f"no profiler trace files were written under {profile_dir}"
+    return "\n".join(_read_trace_text(f) for f in files)
 
 
 def stream_ttft(base_url: str, payload: dict) -> dict:
@@ -338,6 +406,11 @@ class TestNPUGLM52IndexerKVCacheInt8(CustomTestCase):
         cls.baseline_ttfts = measure_shared_prefix_ttft(
             cls.base_url, cls.tokenizer, cls.prefix_ids, cls.question_num_words
         )
+        # Op-level path evidence: profile one short generation before tearing
+        # the baseline server down (asserted in test_indexer_quant_op_in_profile).
+        cls.baseline_profile_blob = profile_indexer_op_names(
+            cls.base_url, os.path.join(cls.log_dir, "baseline_profile")
+        )
         terminate_and_kill_process_tree(cls.process)
         cls.process = None
         cls.baseline_stdout_fh.close()
@@ -359,6 +432,9 @@ class TestNPUGLM52IndexerKVCacheInt8(CustomTestCase):
         print(f"[indexer-int8] int8 max_total_num_tokens = {cls.int8_max_total_num_tokens}")
         cls.int8_ttfts = measure_shared_prefix_ttft(
             cls.base_url, cls.tokenizer, cls.prefix_ids, cls.question_num_words
+        )
+        cls.int8_profile_blob = profile_indexer_op_names(
+            cls.base_url, os.path.join(cls.log_dir, "int8_profile")
         )
 
     @classmethod
@@ -441,6 +517,41 @@ class TestNPUGLM52IndexerKVCacheInt8(CustomTestCase):
             int8_logs,
             "INT8 server log never reports the int8 indexer K buffer; the "
             "recipe was accepted as an arg but never consumed by the pool",
+        )
+
+    def test_indexer_quant_op_in_profile(self):
+        """Path evidence straight from the profiler trace: the torch-op-level
+        events must show the *quant* lightning-indexer op in the INT8 run and
+        never in the baseline run, while the baseline shows the plain
+        lightning-indexer op.
+
+        This discriminates the two CANN call sites (npu_lightning_indexer vs
+        npu_quant_lightning_indexer, dsa_npu_indexer.py:647-696), one layer
+        deeper than the pool-init log line: the pool being built int8 does
+        not by itself prove every forward actually scores through the quant
+        op. The needle is matched against a normalized (lowercased,
+        underscore-stripped) trace so both the torch op spelling and the
+        underlying aclnn spelling hit the same needle.
+        """
+        baseline = _normalize_trace(self.baseline_profile_blob)
+        int8 = _normalize_trace(self.int8_profile_blob)
+        self.assertIn(
+            "lightningindexer",
+            baseline,
+            "baseline profile never calls the lightning indexer op; "
+            "the profiling capture itself failed",
+        )
+        self.assertNotIn(
+            "quantlightningindexer",
+            baseline,
+            "baseline (bf16 indexer) unexpectedly called the quant indexer op",
+        )
+        self.assertIn(
+            "quantlightningindexer",
+            int8,
+            "INT8 profile never calls npu_quant_lightning_indexer: the flag "
+            "was accepted and the pool was built int8, but the per-forward "
+            "indexer scoring still runs the plain bf16 op",
         )
 
     def test_long_prefill_ttft_no_regression(self):
