@@ -1,5 +1,6 @@
 import os
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from urllib.parse import urlparse
@@ -24,6 +25,17 @@ register_npu_ci(est_time=700, suite="full-test-2-npu-a3", nightly=True)
 # (which also echoes the --layernorm-sp-min-tokens value) appears in the log.
 SP_ENABLED_MARKER = "LayerNorm sequence parallelism (SP) ENABLED"
 SP_MIN_TOKENS_MARKER = "layernorm_sp_min_tokens=256"
+
+# Printed by sp_entry_scatter on the first pass whose token count exceeds the
+# threshold: proves the SP route (entry scatter -> sharded layers -> exit
+# gather) was actually taken at runtime, not merely initialized. The init
+# markers above cannot distinguish a silently-broken runs_sp() from a working
+# one, because the replicated path also passes the GSM8K accuracy floor.
+SP_FIRST_PASS_MARKER = "First LayerNorm SP pass engaged"
+
+# Poll for the first-pass marker instead of reading the log once: the log
+# record is flushed by the scheduler process shortly after the forward.
+SP_MARKER_WAIT_SECS = 30
 
 # Without --enable-layernorm-sp, setting the threshold must be rejected at
 # startup by the resolution hook (arg_groups/layernorm_sp_hook.py).
@@ -187,6 +199,22 @@ class TestNPULayerNormSPMinTokens(CustomTestCase):
                 server_log,
                 "server log missing layernorm_sp_min_tokens value; "
                 "--layernorm-sp-min-tokens likely did not take effect",
+            )
+
+            # The long prompt's forward must have actually taken the SP route
+            # (entry scatter + sharded layers + exit gather). Poll because the
+            # scheduler flushes the log record shortly after the forward.
+            deadline = time.time() + SP_MARKER_WAIT_SECS
+            server_log = self._read_log(stdout_file, stderr_file)
+            while SP_FIRST_PASS_MARKER not in server_log and time.time() < deadline:
+                time.sleep(2)
+                server_log = self._read_log(stdout_file, stderr_file)
+            self.assertIn(
+                SP_FIRST_PASS_MARKER,
+                server_log,
+                "server log missing the first-SP-pass marker; the long prompt "
+                "above the threshold likely took the replicated path instead "
+                "(runs_sp never returned True)",
             )
 
             # Functional correctness: 5-shot GSM8K prompts (~1k tokens) all

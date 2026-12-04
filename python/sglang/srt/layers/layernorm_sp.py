@@ -237,14 +237,28 @@ def run_replicated_token_rows(
 
 
 # --- entry scatter / exit gather (once per forward, at the boundary) ----------
+_sp_first_pass_logged = False
+
+
 def sp_entry_scatter(hidden_states: torch.Tensor) -> torch.Tensor:
     """Shard the replicated ``[M, h]`` hidden states along the token dim.
 
     Pads M up to a multiple of tp_size; the padding rows are dropped by the exit
     gather. The input is replicated across the TP group, so this is a local slice.
     """
+    global _sp_first_pass_logged
     num_tokens = hidden_states.shape[0]
     set_sp_num_tokens(num_tokens)
+    # Called only from SP-pass entry points, so the first call proves the SP
+    # route was actually taken (the init-time ENABLED log alone cannot).
+    if not _sp_first_pass_logged:
+        _sp_first_pass_logged = True
+        logger.info(
+            "First LayerNorm SP pass engaged: num_tokens=%d exceeds "
+            "layernorm_sp_min_tokens=%d; token rows are now TP-sharded.",
+            num_tokens,
+            get_parallel().layernorm_sp_min_tokens,
+        )
     group = get_parallel().tp_group
     if group.world_size == 1:
         return hidden_states

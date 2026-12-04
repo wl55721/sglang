@@ -27,6 +27,13 @@ register_npu_ci(est_time=800, suite="full-test-1-npu-a3", nightly=True)
 # /server_info check below.
 FLAG_MARKER = "enable_token_space_processor"
 
+# Printed by get_mm_processor_cls when the token-space strategy is actually
+# selected. Without this check an architecture-name mismatch between the
+# registry and the checkpoint config would silently fall back to the legacy
+# processor while /server_info still reports the flag as enabled (and the
+# parity check would degenerate into legacy-vs-legacy).
+TOKEN_SPACE_MARKER = "Using token-space processor"
+
 # Qwen3-VL is in the token-space registry
 # (sglang/srt/multimodal/token_space_mm_process/models/qwen_vl.py), so with the
 # flag on the server must select TokenSpaceSGLangProcessor instead of the
@@ -185,6 +192,14 @@ class TestNPUTokenSpaceProcessor(CustomTestCase):
                 "token_space_mm_process.models",
                 server_log,
                 "token-space strategy registry failed to load the qwen_vl module",
+            )
+            # The token-space processor was actually selected, not silently
+            # fallen back to the legacy processor.
+            self.assertIn(
+                TOKEN_SPACE_MARKER,
+                server_log,
+                "server log missing the token-space processor selection marker; "
+                "the flag is set but the legacy processor is likely still in use",
             )
 
             # Functional parity: both routes must produce identical outputs.

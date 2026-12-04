@@ -65,6 +65,15 @@ def get_mm_processor_cls(hf_config, model_config=None):
     if get_mm().enable_token_space_processor and not uses_transformers_backend:
         strategy_class = strategy_for(hf_config)
         if strategy_class is not None:
+            # Log the selection: without this, an architecture-name mismatch
+            # would silently fall through to the legacy PROCESSOR_MAPPING below
+            # while /server_info still reports the flag as enabled.
+            logger.info(
+                "Using token-space processor %s (strategy %s) for architectures %s",
+                TokenSpaceSGLangProcessor.__name__,
+                strategy_class.__name__,
+                list(hf_config.architectures or ()),
+            )
             return TokenSpaceSGLangProcessor.for_strategy_and_serving_spec(
                 strategy_class, serving_spec_for(hf_config)
             )
