@@ -63,7 +63,9 @@ from sglang.test.ascend.e2e.test_npu_performance_utils import (
 )
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import (
+    ADMIN_LAUNCH_ARGS_FOR_TEST,
     CustomTestCase,
+    admin_post,
     popen_launch_server,
     terminate_and_kill_process_tree,
 )
@@ -113,7 +115,10 @@ BASE_ARGS = [
     "--deepep-mode",
     "auto",
     "--disable-shared-experts-fusion",
-]
+    # /start_profile and /stop_profile are admin_force endpoints: they reject
+    # with 403 when no admin key is configured, so the profile phase below
+    # needs the server launched with an admin key (requests then carry it).
+] + list(ADMIN_LAUNCH_ARGS_FOR_TEST)
 INT8_ARGS = BASE_ARGS + ["--indexer-kv-cache-dtype", "int8"]
 # Env vars commonly used by single-node A3 launch scripts.
 GLM_SINGLE_NODE_ENVS = {
@@ -209,7 +214,7 @@ def profile_indexer_op_names(base_url: str, profile_dir: str) -> str:
     measured numbers.
     """
     os.makedirs(profile_dir, exist_ok=True)
-    resp = requests.post(
+    resp = admin_post(
         base_url + "/start_profile",
         json={"output_dir": profile_dir, "activities": ["CPU"]},
         timeout=120,
@@ -226,7 +231,7 @@ def profile_indexer_op_names(base_url: str, profile_dir: str) -> str:
         timeout=120,
     )
     resp.raise_for_status()
-    resp = requests.post(base_url + "/stop_profile", timeout=600)
+    resp = admin_post(base_url + "/stop_profile", timeout=600)
     resp.raise_for_status()
     # Traces are flushed asynchronously after /stop_profile acks; wait for
     # the per-rank files (<profile_id>-TP-<rank>...trace.json[.gz]).
