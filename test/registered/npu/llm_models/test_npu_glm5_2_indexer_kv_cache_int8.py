@@ -204,7 +204,8 @@ def _normalize_trace(text: str) -> str:
 
 def profile_indexer_op_names(base_url: str, profile_dir: str) -> str:
     """Profile one short generation and return the concatenated raw trace
-    text from all per-rank trace files.
+    text from all per-rank trace files (one Ascend profiler output tree per
+    scheduler process on NPU).
 
     CPU-only activities are sufficient: the torch-op-level events
     (npu_lightning_indexer vs npu_quant_lightning_indexer) are recorded on
@@ -234,11 +235,20 @@ def profile_indexer_op_names(base_url: str, profile_dir: str) -> str:
     resp = admin_post(base_url + "/stop_profile", timeout=600)
     resp.raise_for_status()
     # Traces are flushed asynchronously after /stop_profile acks; wait for
-    # the per-rank files (<profile_id>-TP-<rank>...trace.json[.gz]).
+    # the trace files. On NPU the Ascend PyTorch Profiler (the
+    # tensorboard_trace_handler the scheduler wires in) writes one directory
+    # tree per scheduler process, not flat per-rank files:
+    #   <profile_dir>/{hostname}_{pid}_{timestamp}_ascend_pt/
+    #     ASCEND_PROFILER_OUTPUT/trace_view.json   <- chrome-trace format,
+    #                                                   torch-op-level events
+    # so the glob must be recursive. The *trace*.json* pattern also matches
+    # the vanilla torch profiler's flat <name>.trace.json[.gz] files, keeping
+    # the helper correct if the NPU path ever switches to plain exports.
+    pattern = os.path.join(profile_dir, "**", "*trace*.json*")
     deadline = time.monotonic() + 300
     files = []
     while time.monotonic() < deadline:
-        files = sorted(glob.glob(os.path.join(profile_dir, "*trace.json*")))
+        files = sorted(glob.glob(pattern, recursive=True))
         if files:
             break
         time.sleep(2)
