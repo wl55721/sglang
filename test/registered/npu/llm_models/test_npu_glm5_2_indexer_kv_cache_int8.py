@@ -129,6 +129,10 @@ GLM_SINGLE_NODE_ENVS = {
     "SGLANG_SET_CPU_AFFINITY": "1",
 }
 LAUNCH_TIMEOUT = 3000
+# Set INDEXER_INT8_KEEP_ARTIFACTS=1 to keep the server logs and the two
+# profiler output trees (baseline_profile/, int8_profile/) after the run for
+# manual inspection; the default cleans the temp dir up.
+KEEP_ARTIFACTS = os.environ.get("INDEXER_INT8_KEEP_ARTIFACTS") == "1"
 
 # Shared-prefix prompts that reproduce the regime the recipe was validated
 # in: PR #42224's own benchmark ran --dataset-name generated-shared-prefix
@@ -464,7 +468,18 @@ class TestNPUGLM52IndexerKVCacheInt8(CustomTestCase):
         ):
             if fh is not None and not fh.closed:
                 fh.close()
-        shutil.rmtree(getattr(cls, "log_dir", ""), ignore_errors=True)
+        if KEEP_ARTIFACTS:
+            log_dir = getattr(cls, "log_dir", "")
+            print(
+                f"[indexer-int8] INDEXER_INT8_KEEP_ARTIFACTS=1: keeping logs and "
+                f"profiler traces under {log_dir}\n"
+                f"  - baseline profile: {os.path.join(log_dir, 'baseline_profile')}\n"
+                f"  - int8 profile:     {os.path.join(log_dir, 'int8_profile')}\n"
+                f"  trace layout per dir: {{hostname}}_{{pid}}_{{ts}}_ascend_pt/"
+                f"ASCEND_PROFILER_OUTPUT/trace_view.json"
+            )
+        else:
+            shutil.rmtree(getattr(cls, "log_dir", ""), ignore_errors=True)
 
     def test_int8_recipe_active(self):
         """The running server must report the requested indexer cache dtype."""
