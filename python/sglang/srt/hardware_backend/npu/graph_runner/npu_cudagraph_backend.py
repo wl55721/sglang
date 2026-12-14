@@ -603,11 +603,15 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         if self._rebind_fence is not None:
             self._rebind_fence.synchronize()
 
+        # The rewrite must complete before replay is enqueued: the device
+        # reads the host-side seq_lens array during replay, so launching the
+        # graph while the update thread is still writing it can feed torn
+        # lengths to attention and hang the device (intermittent).
         update_future = self._update_executor.submit(
             graph.update, cpu_update_input=cpu_update_input
         )
-        graph.replay()
         update_future.result()
+        graph.replay()
 
         fence = self._device_module.Event()
         fence.record()
