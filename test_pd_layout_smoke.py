@@ -39,7 +39,7 @@ from sglang.test.test_utils import (
 )
 
 # ===== 按机器实际环境修改这里 =====
-QWEN3_32B_WEIGHTS_PATH = "/path/to/Qwen3-32B"
+QWEN3_32B_WEIGHTS_PATH = "/home/weights/Qwen3-32B"
 PREFILL_BASE_GPU_ID = "0"  # prefill 起始卡号
 PREFILL_TP = "2"           # prefill tp-size，必须能整除 ATTN_CP_SIZE
 ATTN_CP_SIZE = "2"         # attn_cp_size（>=2 才有真实 CP 分组）
