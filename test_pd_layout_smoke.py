@@ -167,14 +167,17 @@ class TestNpuPdLayoutSmoke(CustomTestCase):
         cls.test_env.update(
             {
                 "MOONCAKE_MASTER": f"127.0.0.1:{cls.mooncake_master_port}",
-                "MOONCAKE_PROTOCOL": "tcp",
+                # Force mooncake's Ascend/MemFabric data plane: with the
+                # default protocol the TCP transport reads the NPU device KV
+                # pool via CPU write() and dies with EFAULT. MOONCAKE_PROTOCOL
+                # is ignored when this is set (protocol hardcodes "ascend").
+                "ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE": "1",
                 "MC_MS_AUTO_DISC": "0",
                 "MOONCAKE_DEVICE": "",
                 "MOONCAKE_TE_META_DATA_SERVER": (
                     f"http://127.0.0.1:{cls.mooncake_metadata_port}/metadata"
                 ),
                 "MOONCAKE_GLOBAL_SEGMENT_SIZE": "4294967296",
-                "ASCEND_MF_STORE_URL": "tcp://127.0.0.1:24667",
             }
         )
         # ASCEND_USE_FIA must only be set on the prefill side: CP attention on
