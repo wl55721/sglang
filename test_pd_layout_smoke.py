@@ -214,6 +214,7 @@ class TestNpuPdLayoutSmoke(CustomTestCase):
             str(cls.bootstrap_port),
             "--port",
             str(cls.prefill_port),
+            "--enable-metrics",
             "--disable-decode-cuda-graph",
             "--disable-prefill-cuda-graph",
         ]
@@ -251,6 +252,7 @@ class TestNpuPdLayoutSmoke(CustomTestCase):
             DECODE_TP,
             "--port",
             str(cls.decode_port),
+            "--enable-metrics",
             "--disable-decode-cuda-graph",
             "--disable-prefill-cuda-graph",
         ]
