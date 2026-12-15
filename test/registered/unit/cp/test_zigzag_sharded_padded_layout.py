@@ -244,7 +244,9 @@ class TestMaterializeOwnedRows(_ShardedStrategyTestCase):
         fake_layer = SimpleNamespace(layer_id=0, k_scale=None, v_scale=None)
         store = Mock()
         kv_layers = Mock()
-        kv_layers.layer.return_value = store
+        # The router hands back a per-layer target whose .store method does
+        # the write; track the .store call itself, not the target object.
+        kv_layers.layer.return_value.store = store
         with get_parallel().override(attn_cp_rank=rank, attn_cp_size=c):
             strategy = get_cp_strategy()
             # Identity gather: the full-sequence KV is the local rows' order.
@@ -315,6 +317,7 @@ class TestPrefillOnlyValidation(CustomTestCase):
             tp_size=2,
             moe_dp_size=1,
             ep_size=1,
+            dcp_size=1,
             pp_size=1,
             enable_unified_memory=False,
             enable_aiter_allreduce_fusion=False,
@@ -459,6 +462,7 @@ class TestShardedModelGating(CustomTestCase):
             tp_size=2,
             moe_dp_size=1,
             ep_size=1,
+            dcp_size=1,
             pp_size=1,
             enable_unified_memory=False,
             enable_aiter_allreduce_fusion=False,
