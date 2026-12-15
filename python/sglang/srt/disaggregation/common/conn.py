@@ -190,6 +190,10 @@ class PrefillServerInfo:
     decode_allocation_policy: str = "early"
     # Each prefill shard-group rank owns a subset of logical KV pages.
     enable_kv_cache_sharding: bool = False
+    # A sharded --cp-kv-layout prefill: every CP rank holds only one stripe of
+    # every page, so no rank's pool holds a full page and decode must pull
+    # from every prefill CP rank.
+    cp_sharded_kv_layout: bool = False
     stores_to_linker: bool = False
     # None when the prefill predates version negotiation.
     transfer_backend: Optional[str] = None
@@ -2161,6 +2165,10 @@ class CommonKVManager(BaseKVManager):
                 self.enable_all_cp_ranks_for_transfer
                 or info.enable_dsa_cache_layer_split
                 or info.enable_kv_cache_sharding
+                # A sharded --cp-kv-layout prefill keeps only each CP rank's
+                # stripe of every page: decode must pull from every CP rank,
+                # or the non-zero CP ranks wait in Bootstrapping forever.
+                or info.cp_sharded_kv_layout
             )
             if not pull_from_all_cp_ranks:
                 # Only retrieve from prefill CP rank 0 when not using all ranks
@@ -2253,6 +2261,7 @@ class CommonKVManager(BaseKVManager):
             "kv_layout": self.kv_layout,
             "dsv41_spec_layout": self.dsv41_spec_layout,
             "spec_kv_layout": self.spec_kv_layout or None,
+            "cp_sharded_kv_layout": self.cp_sharded_kv_layout,
             "load_balance_method": get_parallel().load_balance_method,
             "enable_dsa_cache_layer_split": get_parallel().enable_dsa_cache_layer_split,
             "enable_kv_cache_sharding": get_parallel().enable_kv_cache_sharding,
@@ -3853,6 +3862,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.follow_bootstrap_room: Optional[bool] = None
         self.enable_dsa_cache_layer_split: Optional[bool] = None
         self.enable_kv_cache_sharding: Optional[bool] = None
+        self.cp_sharded_kv_layout: Optional[bool] = None
         self.stores_to_linker: Optional[bool] = None
         self.prefill_http_port: Optional[int] = None
         self.decode_allocation_policy = "early"
@@ -4034,6 +4044,11 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 data.get("enable_kv_cache_sharding", False)
             )
 
+        if self.cp_sharded_kv_layout is None:
+            self.cp_sharded_kv_layout = bool(
+                data.get("cp_sharded_kv_layout", False)
+            )
+
         if self.stores_to_linker is None:
             self.stores_to_linker = bool(data.get("stores_to_linker", False))
 
@@ -4110,6 +4125,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 ),
                 enable_dsa_cache_layer_split=bool(self.enable_dsa_cache_layer_split),
                 enable_kv_cache_sharding=bool(self.enable_kv_cache_sharding),
+                cp_sharded_kv_layout=bool(self.cp_sharded_kv_layout),
                 stores_to_linker=bool(self.stores_to_linker),
                 prefill_http_port=self.prefill_http_port,
                 decode_allocation_policy=self.decode_allocation_policy,
