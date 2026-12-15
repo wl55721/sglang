@@ -133,6 +133,9 @@ class MooncakeTransferEngine(KVTransferEngine):
         self.engine = TransferEngine()
         self.hostname = hostname
         self.gpu_id = gpu_id if gpu_id is not None else 0
+        # Registration location hint; set to "npu:<id>" on Ascend (see
+        # initialize()).
+        self.location: Optional[str] = None
         # MC_FORCE_TCP=1 makes mooncake install TcpTransport instead of RDMA,
         # in which case RDMA HCA selection is irrelevant; pass empty device.
         if os.environ.get("MC_FORCE_TCP") == "1":
@@ -150,7 +153,19 @@ class MooncakeTransferEngine(KVTransferEngine):
 
     def register(self, ptr, length) -> None:
         try:
-            ret_value = self.engine.register_memory(ptr, length)
+            if self.location is None:
+                ret_value = self.engine.register_memory(ptr, length)
+            else:
+                ret_value = self.engine.register_memory(ptr, length, self.location)
+        except TypeError as exc:
+            raise RuntimeError(
+                f"Mooncake register_memory does not accept a location argument "
+                f"(wanted {self.location!r}); this Ascend/memfabric build "
+                "misclassifies NPU device buffers as host memory and fails "
+                "transfers with EFAULT. Use a build based on official "
+                "mooncake-transfer-engine >= v0.3.14 (wildcard location "
+                "binding)."
+            ) from exc
         except Exception as exc:
             raise RuntimeError("Mooncake memory registration failed") from exc
 
@@ -183,7 +198,21 @@ class MooncakeTransferEngine(KVTransferEngine):
             f"[{start:#x}, {end:#x})) on device {self.ib_device!r}"
         )
         try:
-            ret_value = self.engine.batch_register_memory(ptrs, lengths)
+            if self.location is None:
+                ret_value = self.engine.batch_register_memory(ptrs, lengths)
+            else:
+                ret_value = self.engine.batch_register_memory(
+                    ptrs, lengths, self.location
+                )
+        except TypeError as exc:
+            raise RuntimeError(
+                f"Mooncake batch_register_memory does not accept a location "
+                f"argument (wanted {self.location!r}); this Ascend/memfabric "
+                "build misclassifies NPU device buffers as host memory and "
+                "fails transfers with EFAULT. Use a build based on official "
+                "mooncake-transfer-engine >= v0.3.14 (wildcard location "
+                "binding)."
+            ) from exc
         except Exception as exc:
             raise RuntimeError(f"Mooncake failed to register {what}") from exc
 
@@ -228,6 +257,13 @@ class MooncakeTransferEngine(KVTransferEngine):
             # GenAdxlEngineName, publishing a malformed
             # `ip:port:adxl_port` endpoint that fails gethostbyname on dial.
             hostname += f":npu_{suffix}"
+            # ResolveAscendMemType short-circuits any "npu"-prefixed location
+            # to MEM_DEVICE. The "*" wildcard default instead probes with
+            # aclrtPointerGetAttributes, and some memfabric Ascend builds fall
+            # back to MEM_HOST on probe failure ("can not be recognized"),
+            # which routes the KV device pool to the TCP transport: the host
+            # CPU then reads NPU device VAs and writeBody dies with EFAULT.
+            self.location = f"npu:{suffix}"
             protocol = "ascend"
         else:
             # MOONCAKE_PROTOCOL selects the transport (rdma | efa | tcp | ...).
