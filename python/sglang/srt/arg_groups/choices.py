@@ -3,6 +3,9 @@
 import argparse
 from typing import Any, Callable, Optional
 
+from sglang.srt.platforms.cp_kv_layout_registry import (
+    CP_KV_LAYOUT_CHOICES,  # noqa: F401  (re-exported; populated by platform modules)
+)
 from sglang.srt.sampling.watermarking.config import ALGORITHM_CONFIG_FIELDS
 
 LOAD_FORMAT_CHOICES = [
@@ -346,8 +349,9 @@ add_radix_supported_deterministic_attention_backend_choices = (
 # --- Context parallelism ---
 
 CP_STRATEGY_CHOICES = ["zigzag", "interleave"]
-CP_KV_LAYOUT_CHOICES: list[str] = []
-add_cp_kv_layout_choices = CP_KV_LAYOUT_CHOICES.extend
+# CP_KV_LAYOUT_CHOICES (re-exported above) starts empty and is populated by
+# platform modules via cp_kv_layout_registry.register_cp_kv_layout at import
+# time, which always precedes ServerArgs parsing of the argparse choices.
 
 # --- Transport ---
 

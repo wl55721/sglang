@@ -30,37 +30,15 @@ from dataclasses import dataclass
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Callable, List, Literal, Optional, Tuple
 
-from sglang.srt.arg_groups.choices import add_cp_kv_layout_choices
+from sglang.srt.platforms.cp_kv_layout_registry import (
+    ContextParallelStrategyKind,
+    _REGISTERED_CP_KV_LAYOUTS,
+    register_cp_kv_layout,  # noqa: F401  (re-exported for platform modules and tests)
+)
 from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-
-
-class ContextParallelStrategyKind(IntEnum):
-    """Context parallel strategy identifiers."""
-
-    NONE = 0
-    ZIGZAG = 1
-    INTERLEAVE = 2
-
-    @classmethod
-    def from_string(cls, value: str) -> ContextParallelStrategyKind:
-        if value == "zigzag":
-            return cls.ZIGZAG
-        if value == "interleave":
-            return cls.INTERLEAVE
-        raise ValueError(
-            f"Unknown cp_strategy={value!r}; expected one of {{'zigzag', 'interleave'}}"
-        )
-
-    @property
-    def cli_value(self) -> str:
-        return {
-            ContextParallelStrategyKind.NONE: "none",
-            ContextParallelStrategyKind.ZIGZAG: "zigzag",
-            ContextParallelStrategyKind.INTERLEAVE: "interleave",
-        }[self]
 
 
 class CPAttentionBackendKind(IntEnum):
@@ -248,26 +226,6 @@ class ContextParallelStrategy(ABC):
 def _is_dsa_active() -> bool:
     # Placeholder: a real answer needs the model architecture, not config.
     return False
-
-
-_REGISTERED_CP_KV_LAYOUTS: dict[
-    str, tuple[Callable[..., ContextParallelStrategy], ContextParallelStrategyKind]
-] = {}
-
-
-def register_cp_kv_layout(
-    name: str,
-    factory: Callable[..., ContextParallelStrategy],
-    *,
-    kind: ContextParallelStrategyKind,
-) -> None:
-    """Register a KV layout factory for its compatible compute kind."""
-    if name in _REGISTERED_CP_KV_LAYOUTS:
-        # Platform modules import once per process, but a defensive no-op
-        # keeps a double registration from extending the CLI choices twice.
-        return
-    _REGISTERED_CP_KV_LAYOUTS[name] = (factory, kind)
-    add_cp_kv_layout_choices([name])
 
 
 # None is uninitialized; False caches a configured-disabled strategy.
