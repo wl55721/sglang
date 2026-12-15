@@ -17,7 +17,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils.common import run_with_deadline
 from sglang.srt.utils.device import get_device_module, is_npu
-from sglang.srt.utils.network import NetworkAddress, get_free_port, get_local_ip_auto
+from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 
 logger = logging.getLogger(__name__)
 
@@ -220,7 +220,14 @@ class MooncakeTransferEngine(KVTransferEngine):
         if use_ascend_transfer:
             npu_phy_id = envs.ASCEND_NPU_PHY_ID.get()
             suffix = self.gpu_id if npu_phy_id == -1 else npu_phy_id
-            hostname += f":{get_free_port()}:npu_{suffix}"
+            # P2PHANDSHAKE lets mooncake allocate the RPC port itself
+            # (returned by get_rpc_port()), so no extra port is needed here.
+            # The extra `ip:port` segment is actively harmful: memfabric
+            # Ascend builds (and older upstream baselines) parse this name
+            # with rfind(':') and forward the first segment to
+            # GenAdxlEngineName, publishing a malformed
+            # `ip:port:adxl_port` endpoint that fails gethostbyname on dial.
+            hostname += f":npu_{suffix}"
             protocol = "ascend"
         else:
             # MOONCAKE_PROTOCOL selects the transport (rdma | efa | tcp | ...).
