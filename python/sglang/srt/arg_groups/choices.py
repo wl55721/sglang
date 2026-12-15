@@ -3,7 +3,7 @@
 import argparse
 from typing import Any, Callable, Optional
 
-from sglang.srt.platforms.cp_kv_layout_registry import (
+from sglang.srt.arg_groups.cp_kv_layout_registry import (
     CP_KV_LAYOUT_CHOICES,  # noqa: F401  (re-exported; populated by platform modules)
 )
 from sglang.srt.sampling.watermarking.config import ALGORITHM_CONFIG_FIELDS

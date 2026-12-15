@@ -94,10 +94,10 @@ if hasattr(torch, "npu"):
     # Register the NPU zigzag sharded-padded KV layout for --cp-kv-layout
     # before ServerArgs parsing builds the CLI choices (this module is
     # imported during sglang.srt.platforms package init). Import from the
-    # zero-dependency registry, not layers.cp, or importing the platform
-    # would cycle back into the half-initialized platforms package; the
-    # factory lazy-imports the strategy so registration stays lightweight.
-    from sglang.srt.platforms.cp_kv_layout_registry import (
+    # zero-dependency arg_groups registry, not layers.cp, or importing the
+    # platform would cycle back into half-initialized modules; the factory
+    # lazy-imports the strategy so registration stays lightweight.
+    from sglang.srt.arg_groups.cp_kv_layout_registry import (
         ContextParallelStrategyKind,
         register_cp_kv_layout,
     )

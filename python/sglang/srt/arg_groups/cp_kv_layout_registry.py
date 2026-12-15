@@ -14,12 +14,14 @@
 
 """Zero-dependency registry for platform-contributed CP KV layouts.
 
-Platform modules such as ``platforms/npu.py`` are imported while
-``sglang.srt.platforms`` is still executing its package init, so anything they
-import must not reach ``sglang.srt.platforms`` again — importing
-``layers.cp.base`` here would cycle back through distributed/custom_op into the
-half-initialized platforms package. Registration data therefore lives in this
-import-free module; the registered factories import their heavy strategy
+This lives under ``arg_groups`` — not ``platforms`` — on purpose. Importing
+anything from the ``platforms`` package executes its package init, which
+eagerly imports every platform class (cuda, mlu, npu, ...), and some of those
+(e.g. ``mlu.py``) import ``sglang.srt.runtime_context``. ``arg_groups.choices``
+is imported extremely early — ``runtime_context`` installs parallel properties
+at module scope — so if this registry lived under ``platforms``, that early
+import would cycle back into the half-initialized ``runtime_context``. Keep
+this file import-free; registered factories import their heavy strategy
 classes lazily, at first use.
 """
 

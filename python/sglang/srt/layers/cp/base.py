@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Callable, List, Literal, Optional, Tuple
 
-from sglang.srt.platforms.cp_kv_layout_registry import (
+from sglang.srt.arg_groups.cp_kv_layout_registry import (
     ContextParallelStrategyKind,
     _REGISTERED_CP_KV_LAYOUTS,
     register_cp_kv_layout,  # noqa: F401  (re-exported for platform modules and tests)
