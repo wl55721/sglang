@@ -172,6 +172,10 @@ class TestNpuPdLayoutSmoke(CustomTestCase):
                 # pool via CPU write() and dies with EFAULT. MOONCAKE_PROTOCOL
                 # is ignored when this is set (protocol hardcodes "ascend").
                 "ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE": "1",
+                # Detailed Ascend Direct Transport logs (connection
+                # establishment, HCCL error codes) to diagnose the first
+                # batch_transfer_sync_write failure.
+                "ASCEND_TRANSPORT_PRINT": "1",
                 "MC_MS_AUTO_DISC": "0",
                 "MOONCAKE_DEVICE": "",
                 "MOONCAKE_TE_META_DATA_SERVER": (
