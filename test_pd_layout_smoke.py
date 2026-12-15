@@ -5,6 +5,8 @@
              USE_LAYOUT=True 时加 --cp-kv-layout zigzag-sharded-padded
   - decode : gpu 2-3, tp=2（无任何 CP/layout 参数）
   - KV 转移: --disaggregation-transfer-backend mooncake
+  - sgl-router (lb, 端口=31000) 做 PD dispatch：同一请求自动发 prefill+decode
+    并注入 bootstrap 三件套（decode 必须经 HTTP 收到请求才会配对 KV）
   - mooncake_master + mooncake.http_metadata_server 由脚本自启（单机 loopback）
 
 用法：
@@ -17,7 +19,6 @@
 """
 
 import os
-import random
 import re
 import subprocess
 import tempfile
@@ -29,6 +30,7 @@ from urllib.parse import urlparse
 import openai
 import requests
 
+from sglang.test.server_fixtures.disaggregation_fixture import popen_launch_sgl_router
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
@@ -147,11 +149,13 @@ class TestNpuPdLayoutSmoke(CustomTestCase):
         parsed = urlparse(DEFAULT_URL_FOR_TEST)
         cls.base_host = parsed.hostname
         base_port = int(parsed.port)
+        cls.lb_port = base_port
         cls.prefill_port = base_port + 100
         cls.decode_port = base_port + 200
         cls.bootstrap_port = base_port + 500
         cls.prefill_url = f"http://{cls.base_host}:{cls.prefill_port}"
         cls.decode_url = f"http://{cls.base_host}:{cls.decode_port}"
+        cls.lb_url = f"http://{cls.base_host}:{cls.lb_port}"
 
         cls.model = QWEN3_32B_WEIGHTS_PATH
         cls.mode = "layout" if USE_LAYOUT else "baseline"
@@ -182,6 +186,11 @@ class TestNpuPdLayoutSmoke(CustomTestCase):
         cls.start_decode()
         cls._wait_ready(cls.prefill_url + "/health")
         cls._wait_ready(cls.decode_url + "/health")
+        # sgl-router does the PD dispatch: it reads each worker's PD role and
+        # bootstrap port from /server_info, then forwards every request to both
+        # prefill and decode with the bootstrap triplet injected. Without it a
+        # client-side request only reaches prefill and decode never pairs.
+        cls.launch_router()
         time.sleep(5)
 
     @staticmethod
@@ -265,8 +274,21 @@ class TestNpuPdLayoutSmoke(CustomTestCase):
         )
 
     @classmethod
+    def launch_router(cls):
+        cls.process_lb = popen_launch_sgl_router(
+            cls.model,
+            [cls.prefill_url, cls.decode_url],
+            host=cls.base_host,
+            port=cls.lb_port,
+        )
+
+    @classmethod
     def tearDownClass(cls):
-        for proc in [cls.process_decode, cls.process_prefill]:
+        for proc in [
+            cls.process_lb,
+            cls.process_decode,
+            cls.process_prefill,
+        ]:
             if proc:
                 try:
                     terminate_and_kill_process_tree(proc)
@@ -328,23 +350,17 @@ class TestNpuPdLayoutSmoke(CustomTestCase):
         return snapshot
 
     def _chat(self, long_prompt):
-        """Send one PD request with the bootstrap triplet, return the text."""
+        """Send one request through the sgl-router (PD dispatch injects the
+        bootstrap triplet on both prefill and decode sides)."""
         client = openai.Client(
             api_key="sk-123456",
-            base_url=f"{self.prefill_url}/v1",
+            base_url=f"{self.lb_url}/v1",
         )
         response = client.chat.completions.create(
             model=self.model,
             messages=[{"role": "user", "content": long_prompt}],
             temperature=0,
             max_tokens=200,
-            extra_body={
-                # PD protocol: the decode side locates the KV metadata through
-                # these; without them prefill rejects max_tokens>1 requests.
-                "bootstrap_host": self.base_host,
-                "bootstrap_port": self.bootstrap_port,
-                "bootstrap_room": random.randint(1, 2**31),
-            },
         )
         text = response.choices[0].message.content
         return text
