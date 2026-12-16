@@ -416,12 +416,17 @@ def cp_debug_dump(
         "cp_rank": int(cp_rank),
         "cp_size": int(cp_size),
         "page_size": get_schedule().page_size,
+        "pid": os.getpid(),
     }
     for name, value in payload.items():
         dump[name] = value.detach().cpu() if isinstance(value, torch.Tensor) else value
     directory = envs.SGLANG_DEBUG_CP_DUMP_DIR.get()
     os.makedirs(directory, exist_ok=True)
-    path = os.path.join(directory, f"{tag}_L{layer_id}_rank{cp_rank}.pt")
+    # Include the pid: under PD the prefill and decode schedulers are
+    # separate processes sharing one dump directory, and both fire the
+    # fia tag; without it the later writer would overwrite the other's
+    # only snapshot.
+    path = os.path.join(directory, f"{tag}_L{layer_id}_rank{cp_rank}_pid{os.getpid()}.pt")
     torch.save(dump, path)
     _cp_dump_logger.info(
         "CP debug dump %s: %s (layer %d, rank %d/%d, %d tokens)",
