@@ -1,8 +1,8 @@
-"""NPU 单机 PD 冒烟：--cp-kv-layout zigzag-sharded-padded。
+"""NPU 单机 PD 冒烟 + layout 前后基准对比：--cp-kv-layout zigzag-sharded-padded。
 
 单机分卡 PD 拓扑（不占用四机）：
   - prefill: gpu 0-1, tp=2, attn_cp_size=2, zigzag CP,
-             USE_LAYOUT=True 时加 --cp-kv-layout zigzag-sharded-padded
+             layout 轮加 --cp-kv-layout zigzag-sharded-padded
   - decode : gpu 2-3, tp=2（无任何 CP/layout 参数）
   - KV 转移: --disaggregation-transfer-backend mooncake
   - sgl-router (lb, 端口=31000) 做 PD dispatch：同一请求自动发 prefill+decode
@@ -11,15 +11,20 @@
 
 用法：
   1. 把 QWEN3_32B_WEIGHTS_PATH 改成机器上的实际权重路径
-  2. USE_LAYOUT=True 跑一遍（layout）；改为 False 再跑一遍（基线）
-     两遍输出的 KV 峰值对比即收缩断言（cp=2 时 layout 应约为一半）
-  3. python test_pd_layout_smoke.py
+  2. python test_pd_layout_smoke.py
+     依次自动跑 baseline（KV 全量存）与 layout（zigzag-sharded-padded）两轮，
+     每轮后台采样 KV 峰值 + 发 5 条流式请求记录 TTFT/端到端时延/解码速度，
+     两轮结束后自动打印对比表（cp=2 时 layout 的 KV 峰值应约为 baseline 一半）。
+  3. 只跑其中一轮：python test_pd_layout_smoke.py TestNpuPdLayoutSharded
+     （或 TestNpuPdLayoutBaseline）；此时跳过对比表。
 
-注意：跑第二遍前确认第一遍进程已全部退出（脚本 tearDown 会清理）。
+注意：两轮会先后完整起停服务器（tearDownClass 已清理），总耗时约为单轮两倍。
 """
 
+import json
 import os
 import re
+import statistics
 import subprocess
 import tempfile
 import threading
@@ -48,17 +53,91 @@ ATTN_CP_SIZE = "2"         # attn_cp_size（>=2 才有真实 CP 分组）
 DECODE_BASE_GPU_ID = "2"   # decode 起始卡号（避开 prefill 的卡）
 DECODE_TP = "2"            # decode tp-size
 
-# True = layout 模式（--cp-kv-layout zigzag-sharded-padded）
-# False = 基线模式（zigzag CP 但 KV 全量存），用于对比
-USE_LAYOUT = True
+# 每轮基准压测的请求数与输出长度
+BENCH_REQUESTS = 5
+BENCH_MAX_TOKENS = 200
+
+# 对比用的 KV 相关指标（取运行期峰值）
+KV_GAUGES = (
+    "sglang:token_usage",
+    "sglang:full_token_usage",
+    "sglang:sum_seq_lens",
+    "sglang:decode_sum_seq_lens",
+)
 
 
-class TestNpuPdLayoutSmoke(CustomTestCase):
-    """NPU 单机 PD smoke for --cp-kv-layout zigzag-sharded-padded.
+def _result_path(mode: str) -> str:
+    return f"pd_smoke_result_{mode}.json"
 
-    [Test Category] Functional
-    [Test Target] --cp-kv-layout zigzag-sharded-padded / PD prefill + mooncake
-    """
+
+class _NpuPdSmokeBase:
+    """服务器生命周期 + 请求/采样实现；由两个 TestCase 子类按 USE_LAYOUT 混入。"""
+
+    # True = layout 模式（--cp-kv-layout zigzag-sharded-padded）
+    # False = 基线模式（zigzag CP 但 KV 全量存），用于对比
+    USE_LAYOUT = True
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mode = "layout" if cls.USE_LAYOUT else "baseline"
+        # 清掉上一轮的同名结果文件，避免崩溃后留下旧数据混入对比
+        try:
+            os.remove(_result_path(cls.mode))
+        except OSError:
+            pass
+
+        parsed = urlparse(DEFAULT_URL_FOR_TEST)
+        cls.base_host = parsed.hostname
+        base_port = int(parsed.port)
+        cls.lb_port = base_port
+        cls.prefill_port = base_port + 100
+        cls.decode_port = base_port + 200
+        cls.bootstrap_port = base_port + 500
+        cls.prefill_url = f"http://{cls.base_host}:{cls.prefill_port}"
+        cls.decode_url = f"http://{cls.base_host}:{cls.decode_port}"
+        cls.lb_url = f"http://{cls.base_host}:{cls.lb_port}"
+
+        cls.model = QWEN3_32B_WEIGHTS_PATH
+        print(f"\n===== [{cls.mode}] launching single-node PD on {cls.base_host} =====")
+
+        # Mooncake first, then snapshot env so every worker inherits the endpoints.
+        cls._start_mooncake_services()
+        cls.test_env = dict(os.environ)
+        cls.test_env.update(
+            {
+                "MOONCAKE_MASTER": f"127.0.0.1:{cls.mooncake_master_port}",
+                # Force mooncake's Ascend/MemFabric data plane: with the
+                # default protocol the TCP transport reads the NPU device KV
+                # pool via CPU write() and dies with EFAULT. MOONCAKE_PROTOCOL
+                # is ignored when this is set (protocol hardcodes "ascend").
+                "ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE": "1",
+                # Detailed Ascend Direct Transport logs (connection
+                # establishment, HCCL error codes) to diagnose the first
+                # batch_transfer_sync_write failure.
+                "ASCEND_TRANSPORT_PRINT": "1",
+                "MC_MS_AUTO_DISC": "0",
+                "MOONCAKE_DEVICE": "",
+                "MOONCAKE_TE_META_DATA_SERVER": (
+                    f"http://127.0.0.1:{cls.mooncake_metadata_port}/metadata"
+                ),
+                "MOONCAKE_GLOBAL_SEGMENT_SIZE": "4294967296",
+            }
+        )
+        # ASCEND_USE_FIA must only be set on the prefill side: CP attention on
+        # Ascend requires the FIA path, while decode keeps its original route.
+        cls.prefill_env = dict(cls.test_env)
+        cls.prefill_env["ASCEND_USE_FIA"] = "1"
+
+        cls.start_prefill()
+        cls.start_decode()
+        cls._wait_ready(cls.prefill_url + "/health")
+        cls._wait_ready(cls.decode_url + "/health")
+        # sgl-router does the PD dispatch: it reads each worker's PD role and
+        # bootstrap port from /server_info, then forwards every request to both
+        # prefill and decode with the bootstrap triplet injected. Without it a
+        # client-side request only reaches prefill and decode never pairs.
+        cls.launch_router()
+        time.sleep(5)
 
     @classmethod
     def _start_mooncake_services(cls):
@@ -144,62 +223,6 @@ class TestNpuPdLayoutSmoke(CustomTestCase):
             f"\nmaster log tail:\n{cls._mooncake_log_tail('master')}"
         )
 
-    @classmethod
-    def setUpClass(cls):
-        parsed = urlparse(DEFAULT_URL_FOR_TEST)
-        cls.base_host = parsed.hostname
-        base_port = int(parsed.port)
-        cls.lb_port = base_port
-        cls.prefill_port = base_port + 100
-        cls.decode_port = base_port + 200
-        cls.bootstrap_port = base_port + 500
-        cls.prefill_url = f"http://{cls.base_host}:{cls.prefill_port}"
-        cls.decode_url = f"http://{cls.base_host}:{cls.decode_port}"
-        cls.lb_url = f"http://{cls.base_host}:{cls.lb_port}"
-
-        cls.model = QWEN3_32B_WEIGHTS_PATH
-        cls.mode = "layout" if USE_LAYOUT else "baseline"
-        print(f"\n===== [{cls.mode}] launching single-node PD on {cls.base_host} =====")
-
-        # Mooncake first, then snapshot env so every worker inherits the endpoints.
-        cls._start_mooncake_services()
-        cls.test_env = dict(os.environ)
-        cls.test_env.update(
-            {
-                "MOONCAKE_MASTER": f"127.0.0.1:{cls.mooncake_master_port}",
-                # Force mooncake's Ascend/MemFabric data plane: with the
-                # default protocol the TCP transport reads the NPU device KV
-                # pool via CPU write() and dies with EFAULT. MOONCAKE_PROTOCOL
-                # is ignored when this is set (protocol hardcodes "ascend").
-                "ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE": "1",
-                # Detailed Ascend Direct Transport logs (connection
-                # establishment, HCCL error codes) to diagnose the first
-                # batch_transfer_sync_write failure.
-                "ASCEND_TRANSPORT_PRINT": "1",
-                "MC_MS_AUTO_DISC": "0",
-                "MOONCAKE_DEVICE": "",
-                "MOONCAKE_TE_META_DATA_SERVER": (
-                    f"http://127.0.0.1:{cls.mooncake_metadata_port}/metadata"
-                ),
-                "MOONCAKE_GLOBAL_SEGMENT_SIZE": "4294967296",
-            }
-        )
-        # ASCEND_USE_FIA must only be set on the prefill side: CP attention on
-        # Ascend requires the FIA path, while decode keeps its original route.
-        cls.prefill_env = dict(cls.test_env)
-        cls.prefill_env["ASCEND_USE_FIA"] = "1"
-
-        cls.start_prefill()
-        cls.start_decode()
-        cls._wait_ready(cls.prefill_url + "/health")
-        cls._wait_ready(cls.decode_url + "/health")
-        # sgl-router does the PD dispatch: it reads each worker's PD role and
-        # bootstrap port from /server_info, then forwards every request to both
-        # prefill and decode with the bootstrap triplet injected. Without it a
-        # client-side request only reaches prefill and decode never pairs.
-        cls.launch_router()
-        time.sleep(5)
-
     @staticmethod
     def _wait_ready(url, timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH):
         from sglang.utils import wait_for_http_ready
@@ -234,7 +257,7 @@ class TestNpuPdLayoutSmoke(CustomTestCase):
             "--disable-decode-cuda-graph",
             "--disable-prefill-cuda-graph",
         ]
-        if USE_LAYOUT:
+        if cls.USE_LAYOUT:
             prefill_args += [
                 "--cp-kv-layout",
                 "zigzag-sharded-padded",
@@ -292,9 +315,9 @@ class TestNpuPdLayoutSmoke(CustomTestCase):
     @classmethod
     def tearDownClass(cls):
         for proc in [
-            cls.process_lb,
-            cls.process_decode,
-            cls.process_prefill,
+            getattr(cls, "process_lb", None),
+            getattr(cls, "process_decode", None),
+            getattr(cls, "process_prefill", None),
         ]:
             if proc:
                 try:
@@ -335,19 +358,15 @@ class TestNpuPdLayoutSmoke(CustomTestCase):
             + "\n\n请开始总结。"
         )
 
-    def _metrics_snapshot(self, url):
+    @staticmethod
+    def _metrics_snapshot(url):
         """Pull KV-related gauges from /metrics as {metric_name: value}."""
         snapshot = {}
         try:
             text = requests.get(url, timeout=5).text
         except requests.RequestException:
             return snapshot
-        for name in (
-            "sglang:token_usage",
-            "sglang:full_token_usage",
-            "sglang:sum_seq_lens",
-            "sglang:decode_sum_seq_lens",
-        ):
+        for name in KV_GAUGES:
             for m in re.finditer(
                 rf"^{re.escape(name)}(?:\{{[^}}]*\}})?\s+([0-9.eE+-]+)",
                 text,
@@ -356,32 +375,45 @@ class TestNpuPdLayoutSmoke(CustomTestCase):
                 snapshot[name] = max(snapshot.get(name, 0.0), float(m.group(1)))
         return snapshot
 
-    def _chat(self, long_prompt):
-        """Send one request through the sgl-router (PD dispatch injects the
-        bootstrap triplet on both prefill and decode sides)."""
-        client = openai.Client(
-            api_key="sk-123456",
-            base_url=f"{self.lb_url}/v1",
-        )
-        response = client.chat.completions.create(
+    def _chat_stream(self, long_prompt):
+        """流式发送一条请求，返回 (text, ttft, e2e, output_chunks)。
+
+        output_chunks 按流式 delta 计数，近似等于输出 token 数。
+        """
+        client = openai.Client(api_key="sk-123456", base_url=f"{self.lb_url}/v1")
+        t0 = time.perf_counter()
+        ttft = None
+        text_parts = []
+        chunks = 0
+        stream = client.chat.completions.create(
             model=self.model,
             messages=[{"role": "user", "content": long_prompt}],
             temperature=0,
-            max_tokens=200,
+            max_tokens=BENCH_MAX_TOKENS,
+            stream=True,
         )
-        text = response.choices[0].message.content
-        return text
+        for chunk in stream:
+            delta = chunk.choices[0].delta if chunk.choices else None
+            content = delta.content if delta else None
+            if not content:
+                continue
+            if ttft is None:
+                ttft = time.perf_counter() - t0
+            chunks += 1
+            text_parts.append(content)
+        e2e = time.perf_counter() - t0
+        return "".join(text_parts), ttft, e2e, chunks
 
     # ------------------------------------------------------------------
     # tests
     # ------------------------------------------------------------------
 
-    def test_pd_smoke_and_kv_usage(self):
+    def test_pd_smoke_benchmark(self):
         long_prompt = self._long_prompt(8000)
         metrics_url = f"{self.prefill_url}/metrics"
 
         # Background sampler: KV gauges peak during prefill+transfer, and the
-        # pool is freed once the request finishes, so poll while it runs.
+        # pool is freed once requests finish, so poll while they run.
         stop = threading.Event()
         peak = {}
 
@@ -394,23 +426,108 @@ class TestNpuPdLayoutSmoke(CustomTestCase):
         sampler = threading.Thread(target=_sample, daemon=True)
         sampler.start()
 
+        samples = []
         try:
-            text = self._chat(long_prompt)
+            for i in range(BENCH_REQUESTS):
+                text, ttft, e2e, tokens = self._chat_stream(long_prompt)
+                self.assertIsNotNone(text)
+                self.assertGreater(
+                    len(text), 0, "PD request returned an empty response"
+                )
+                samples.append({"ttft": ttft, "e2e": e2e, "tokens": tokens})
+                print(
+                    f"[{self.mode}] request {i + 1}/{BENCH_REQUESTS}: "
+                    f"ttft={ttft:.3f}s e2e={e2e:.3f}s out_tokens={tokens} "
+                    f"decode={tokens / max(e2e - ttft, 1e-6):.1f} tok/s"
+                )
         finally:
             time.sleep(2)
             stop.set()
             sampler.join(timeout=5)
 
-        print(f"\n[{self.mode}] response (first 200 chars): {text!r}")
-        self.assertIsNotNone(text)
-        self.assertGreater(len(text), 0, "PD request returned an empty response")
+        def _stats(key):
+            xs = [s[key] for s in samples]
+            return {
+                "min": min(xs),
+                "mean": statistics.mean(xs),
+                "median": statistics.median(xs),
+                "max": max(xs),
+            }
 
-        print(f"[{self.mode}] KV gauge peaks during request: {peak}")
-        # Record the peaks for the baseline-vs-layout comparison; values are
-        # printed (not asserted) because pool sizing differs between runs.
-        with open(f"kv_peak_{self.mode}.txt", "w") as f:
-            f.write(repr(peak))
+        tok_s = [s["tokens"] / max(s["e2e"] - s["ttft"], 1e-6) for s in samples]
+        summary = {
+            "ttft": _stats("ttft"),
+            "e2e": _stats("e2e"),
+            "tokens": _stats("tokens"),
+            "decode_tok_s": {
+                "min": min(tok_s),
+                "mean": statistics.mean(tok_s),
+                "median": statistics.median(tok_s),
+                "max": max(tok_s),
+            },
+        }
+
+        print(f"\n[{self.mode}] response head: {text[:120]!r}")
+        print(f"[{self.mode}] KV gauge peaks during benchmark: {peak}")
+        print(f"[{self.mode}] benchmark summary:\n{json.dumps(summary, indent=2)}")
+
+        result = {"mode": self.mode, "kv_peak": peak, "summary": summary}
+        with open(_result_path(self.mode), "w") as f:
+            json.dump(result, f, indent=2)
+        print(f"[{self.mode}] results written to {_result_path(self.mode)}")
+
+
+class TestNpuPdLayoutBaseline(_NpuPdSmokeBase, CustomTestCase):
+    """baseline：zigzag CP，但 KV 全量存（不加 --cp-kv-layout）。
+
+    [Test Category] Functional
+    [Test Target] PD prefill + mooncake KV transfer (no cp-kv-layout)
+    """
+
+    USE_LAYOUT = False
+
+
+class TestNpuPdLayoutSharded(_NpuPdSmokeBase, CustomTestCase):
+    """layout：--cp-kv-layout zigzag-sharded-padded（KV 按 CP 分片存储）。
+
+    [Test Category] Functional
+    [Test Target] --cp-kv-layout zigzag-sharded-padded / PD prefill + mooncake
+    """
+
+    USE_LAYOUT = True
+
+
+def _print_benchmark_comparison():
+    """两轮都跑完后，打印 baseline vs layout 的对比表。"""
+    try:
+        with open(_result_path("baseline")) as f:
+            baseline = json.load(f)
+        with open(_result_path("layout")) as f:
+            layout = json.load(f)
+    except FileNotFoundError as e:
+        print(f"\n跳过对比：{e}（该轮未运行或失败）")
+        return
+
+    def _ratio(b, l):
+        return f"{l / b:.2f}x" if b and b > 0 else "n/a"
+
+    print("\n" + "=" * 20 + " baseline vs layout 基准对比 " + "=" * 20)
+    print(f"{'指标':<30}{'baseline':>14}{'layout':>14}{'layout/base':>14}")
+    for gauge in KV_GAUGES:
+        b = baseline["kv_peak"].get(gauge)
+        l = layout["kv_peak"].get(gauge)
+        print(f"{gauge:<30}{b!s:>14}{l!s:>14}{_ratio(b, l):>14}")
+    for name, label in (
+        ("ttft", "TTFT median (s)"),
+        ("e2e", "E2E median (s)"),
+        ("decode_tok_s", "decode tok/s median"),
+    ):
+        b = baseline["summary"][name]["median"]
+        l = layout["summary"][name]["median"]
+        print(f"{label:<30}{b:>14.3f}{l:>14.3f}{_ratio(b, l):>14}")
+    print("（cp=2 时 layout 的 KV 峰值预期约为 baseline 的一半；时延应大致持平）")
 
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(exit=False)
+    _print_benchmark_comparison()
