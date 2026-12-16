@@ -337,17 +337,52 @@ class _NpuPdSmokeBase:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _long_prompt(target_tokens: int = 8000) -> str:
-        """A long synthetic text so the zigzag stripe path actually engages."""
-        paragraph = (
+    def _long_prompt(target_tokens: int = 8000, variant: int = 0) -> str:
+        """A long synthetic text so the zigzag stripe path actually engages.
+
+        variant 选不同主题段落：5 条请求内容完全不同，用于判别 layout 轮
+        的退化输出是"页复用读到上一次请求的 KV 残留"（换内容后恢复）
+        还是"传输/分配 offset 错位"（换内容后仍退化）。
+        """
+        paragraphs = (
+            # 0: logistics
             "The logistics company operates a network of regional warehouses "
             "that receive shipments from manufacturers, consolidate orders by "
             "destination, and dispatch trucks along fixed routes every morning. "
             "Inventory is counted twice a day, and discrepancies above two "
             "percent trigger a full audit of the affected aisle. Drivers log "
             "delivery confirmations on handheld devices, which sync to the "
-            "central scheduling system within minutes. "
+            "central scheduling system within minutes. ",
+            # 1: hospital
+            "The regional hospital routes patients through a triage desk that "
+            "assigns urgency scores before wards are chosen by availability. "
+            "Nurses record vitals on tablets every four hours, and abnormal "
+            "readings page the duty doctor immediately. Pharmacy orders are "
+            "batched twice per shift, and expired stock is quarantined the "
+            "same afternoon it is detected by the audit team. ",
+            # 2: school
+            "The district school centralizes lesson plans in a shared library "
+            "where teachers adapt templates to their class level each week. "
+            "Attendance is taken electronically at the first bell, and absences "
+            "longer than three days trigger a counselor callback. Exams are "
+            "printed overnight, graded by scanners, and results reach parents "
+            "through the portal before the weekend. ",
+            # 3: bank
+            "The community bank opens branch counters at nine and routes loan "
+            "files to a back office that scores applicants against policy "
+            "rules. Tellers reconcile cash drawers twice daily, and gaps above "
+            "a fixed threshold freeze the account until a supervisor recounts "
+            "it. Card disputes are logged by phone agents and resolved within "
+            "ten business days by the investigations desk. ",
+            # 4: hotel
+            "The seaside hotel assigns rooms by a yield system that balances "
+            "advance bookings against walk-in demand every evening. Housekeeping "
+            "inspects each vacated room against a checklist before it returns "
+            "to the pool, and failed inspections reopen a work order. Restaurant "
+            "stock is ordered per forecast, and shortages are flagged to the "
+            "chief chef before the dinner service begins. ",
         )
+        paragraph = paragraphs[variant % len(paragraphs)]
         repeats = max(target_tokens // 70, 10)
         text = paragraph * repeats
         return (
@@ -407,7 +442,6 @@ class _NpuPdSmokeBase:
     # ------------------------------------------------------------------
 
     def test_pd_smoke_benchmark(self):
-        long_prompt = self._long_prompt(8000)
         metrics_url = f"{self.prefill_url}/metrics"
 
         # Background sampler: KV gauges peak during prefill+transfer, and the
@@ -427,7 +461,10 @@ class _NpuPdSmokeBase:
         samples = []
         try:
             for i in range(BENCH_REQUESTS):
-                text, ttft, e2e, tokens = self._chat_stream(long_prompt)
+                # 每条请求用不同主题的 prompt（长度一致，两轮公平）
+                text, ttft, e2e, tokens = self._chat_stream(
+                    self._long_prompt(8000, variant=i)
+                )
                 self.assertIsNotNone(text)
                 self.assertGreater(
                     len(text), 0, "PD request returned an empty response"
