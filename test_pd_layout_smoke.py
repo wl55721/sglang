@@ -432,14 +432,14 @@ class _NpuPdSmokeBase:
                 self.assertGreater(
                     len(text), 0, "PD request returned an empty response"
                 )
-                samples.append({"ttft": ttft, "e2e": e2e, "tokens": tokens})
+                samples.append(
+                    {"ttft": ttft, "e2e": e2e, "tokens": tokens, "head": text[:80]}
+                )
                 print(
                     f"[{self.mode}] request {i + 1}/{BENCH_REQUESTS}: "
                     f"ttft={ttft:.3f}s e2e={e2e:.3f}s out_tokens={tokens} "
                     f"decode={tokens / max(e2e - ttft, 1e-6):.1f} tok/s"
                 )
-                # 每条都打印响应开头，便于发现退化重复文本（KV 分片错位的典型症状）
-                print(f"[{self.mode}]   head: {text[:80]!r}")
         finally:
             time.sleep(2)
             stop.set()
@@ -467,7 +467,11 @@ class _NpuPdSmokeBase:
             },
         }
 
-        print(f"\n[{self.mode}] KV gauge peaks during benchmark: {peak}")
+        # 统一打印每条响应开头，便于发现退化重复文本（KV 分片错位的典型症状）
+        print(f"\n[{self.mode}] response heads:")
+        for i, s in enumerate(samples):
+            print(f"  {i + 1}: {s['head']!r}")
+        print(f"[{self.mode}] KV gauge peaks during benchmark: {peak}")
         print(f"[{self.mode}] benchmark summary:\n{json.dumps(summary, indent=2)}")
 
         result = {"mode": self.mode, "kv_peak": peak, "summary": summary}
