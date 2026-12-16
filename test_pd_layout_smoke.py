@@ -57,12 +57,10 @@ DECODE_TP = "2"            # decode tp-size
 BENCH_REQUESTS = 5
 BENCH_MAX_TOKENS = 200
 
-# 对比用的 KV 相关指标（取运行期峰值）
+# 对比用的 KV 相关指标（取运行期峰值；prefill 侧 metrics 上实际存在的 gauge）
 KV_GAUGES = (
     "sglang:token_usage",
     "sglang:full_token_usage",
-    "sglang:sum_seq_lens",
-    "sglang:decode_sum_seq_lens",
 )
 
 
@@ -440,6 +438,8 @@ class _NpuPdSmokeBase:
                     f"ttft={ttft:.3f}s e2e={e2e:.3f}s out_tokens={tokens} "
                     f"decode={tokens / max(e2e - ttft, 1e-6):.1f} tok/s"
                 )
+                # 每条都打印响应开头，便于发现退化重复文本（KV 分片错位的典型症状）
+                print(f"[{self.mode}]   head: {text[:80]!r}")
         finally:
             time.sleep(2)
             stop.set()
@@ -467,8 +467,7 @@ class _NpuPdSmokeBase:
             },
         }
 
-        print(f"\n[{self.mode}] response head: {text[:120]!r}")
-        print(f"[{self.mode}] KV gauge peaks during benchmark: {peak}")
+        print(f"\n[{self.mode}] KV gauge peaks during benchmark: {peak}")
         print(f"[{self.mode}] benchmark summary:\n{json.dumps(summary, indent=2)}")
 
         result = {"mode": self.mode, "kv_peak": peak, "summary": summary}
