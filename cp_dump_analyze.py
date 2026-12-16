@@ -41,7 +41,9 @@ def stats(t):
 
 
 def diff(a, b):
-    """Return (max_abs_diff, num_mismatch) or None if shapes differ."""
+    """Return (max_abs_diff, num_mismatch); None num_mismatch = shape mismatch."""
+    if not torch.is_tensor(a) or not torch.is_tensor(b):
+        return (0.0, 0) if a == b else (float("inf"), 1)
     if a.shape != b.shape:
         return ("shape %s vs %s" % (tuple(a.shape), tuple(b.shape)), None)
     if a.numel() == 0:
@@ -53,6 +55,8 @@ def diff(a, b):
 
 
 def fmt_pair(a, b):
+    if not torch.is_tensor(a) or not torch.is_tensor(b):
+        return "EQUAL (%s)" % (a,) if a == b else "DIFFER: %s vs %s" % (a, b)
     r = diff(a, b)
     if r[1] is None:
         return "SHAPE MISMATCH %s" % r[0]
@@ -75,7 +79,11 @@ def self_check(name, d):
           % (name, d.get("pid"), d.get("cp_rank"), d.get("cp_size"), d.get("num_tokens")))
     for src, pool in (("kv_src_k", "pool_k"), ("kv_src_v", "pool_v")):
         if src in d and pool in d:
-            print("   %-9s vs %-9s : %s" % (src, pool, fmt_pair(d[src], d[pool])))
+            p = d[pool]
+            # The FIA pool view is [rows, 1, H, D]; drop the head dim.
+            if torch.is_tensor(p) and p.dim() == 4 and p.shape[1] == 1:
+                p = p.squeeze(1)
+            print("   %-9s vs %-9s : %s" % (src, pool, fmt_pair(d[src], p)))
         else:
             print("   %-9s/%-9s missing, skipped" % (src, pool))
 
@@ -95,6 +103,11 @@ def cross_round(a, b):
             print("   %-16s: %s" % (key, fmt_pair(a[key], b[key])))
         else:
             print("   %-16s: missing, skipped" % key)
+    if "block_table" in a and "block_table" in b:
+        print("   %-16s: %s (page allocation order may legitimately differ)"
+              % ("block_table", fmt_pair(a["block_table"], b["block_table"])))
+    else:
+        print("   %-16s: missing, skipped" % "block_table")
     print("   -- raw paged cache rows (physical layouts differ by design; "
           "equality is informational only) --")
     for key in ("kv_k", "kv_v"):
