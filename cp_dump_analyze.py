@@ -106,6 +106,8 @@ def cross_round(a, b):
     if "block_table" in a and "block_table" in b:
         print("   %-16s: %s (page allocation order may legitimately differ)"
               % ("block_table", fmt_pair(a["block_table"], b["block_table"])))
+        print("   default block_table rows:\n%s" % a["block_table"])
+        print("   sharded block_table rows:\n%s" % b["block_table"])
     else:
         print("   %-16s: missing, skipped" % "block_table")
     print("   -- raw paged cache rows (physical layouts differ by design; "
@@ -117,6 +119,41 @@ def cross_round(a, b):
                   % (key, sa["norm"], sa["absmax"], sb["norm"], sb["absmax"]))
         else:
             print("   %-6s: missing, skipped" % key)
+    if "attn_out" in a and "attn_out" in b and torch.is_tensor(a["attn_out"]):
+        fa = a["attn_out"].float()
+        fb = b["attn_out"].float()
+        if fa.shape == fb.shape and fa.dim() >= 2:
+            d = (fa - fb).abs().amax(dim=tuple(range(1, fa.dim())))
+            tol = ATOL + RTOL * fb.abs().amax(dim=tuple(range(1, fb.dim())))
+            bad = (d > tol).nonzero().flatten().tolist()
+            print("   -- attn_out per-row mismatch: %d/%d rows differ" % (len(bad), fa.shape[0]))
+            print("   differing rows: %s" % bad)
+
+
+def kv_src_align(default, sharded):
+    """Compare the gathered write sources of both rounds, aligned on the
+    virtual row each row holds. Virtual rows are layout-independent, so
+    any mismatch means the gathered KV itself is wrong (all_gather /
+    reorder), not the pool scatter (already proven by the self-checks)."""
+    print("== write-source alignment [default pid %s] vs [sharded pid %s]"
+          % (default.get("pid"), sharded.get("pid")))
+    for key in ("virtual_loc", "kv_src_k", "kv_src_v"):
+        if key not in default or key not in sharded:
+            print("   %s missing in one dump, skipped" % key)
+            return
+    dmap = {int(v): i for i, v in enumerate(default["virtual_loc"].tolist())}
+    matched = [i for i, v in enumerate(sharded["virtual_loc"].tolist())
+               if int(v) in dmap]
+    print("   rows matched on virtual_loc: %d/%d (dump covers disjoint "
+          "page ranges; a partial match is expected)" % (len(matched),
+                                                         sharded["virtual_loc"].shape[0]))
+    if not matched:
+        print("   no overlap; raise SGLANG_DEBUG_CP_DUMP_ROWS and rerun")
+        return
+    di = torch.tensor([dmap[int(sharded["virtual_loc"][i])] for i in matched])
+    si = torch.tensor(matched)
+    print("   kv_src_k: %s" % fmt_pair(default["kv_src_k"][di], sharded["kv_src_k"][si]))
+    print("   kv_src_v: %s" % fmt_pair(default["kv_src_v"][di], sharded["kv_src_v"][si]))
 
 
 def verdict(has_default, has_sharded, fia_default, fia_sharded):
@@ -142,9 +179,11 @@ def verdict(has_default, has_sharded, fia_default, fia_sharded):
         return
     r = diff(fia_default["attn_out"], fia_sharded["attn_out"])
     if r[1] is None or r[1] > 0:
-        print("   attn_out differs while q and metadata match -> P-side KV "
-              "content or read path differs; check the self-checks above "
-              "and the write dumps' kv_src cross-round alignment.")
+        print("   attn_out differs while q and metadata match.")
+        print("   -> if the write-source alignment above mismatches: the "
+              "gathered KV itself is wrong (all_gather / reorder bug).")
+        print("   -> if it matches: the pool scatter is proven correct, so "
+              "the FIA read-side page mapping is the suspect.")
         return
     print("   All dumped quantities match within tolerance; the corruption "
           "lies further downstream (transfer / D-side / sampler).")
@@ -181,6 +220,9 @@ def main():
     else:
         print("== cross-round: fia dumps incomplete (default=%d sharded=%d)"
               % (len(fia_default), len(fia_sharded)))
+
+    if write_default and write_sharded:
+        kv_src_align(write_default[0][1], write_sharded[0][1])
 
     verdict(
         bool(write_default), bool(write_sharded),
