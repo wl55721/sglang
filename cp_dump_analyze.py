@@ -16,6 +16,15 @@ Interpretation table reproduced here for reference:
   - fia metadata mismatch        -> FIA metadata (cu_seqlens / cache_seqlens)
   - fia attn_out mismatch while everything else matches -> P-side KV
     semantics differ; bug is upstream of attention output
+  - write-audit ownership/projection violations -> the write-side id
+    projection contradicts the runtime truth (transfer/allocator bug)
+  - write-audit cross-rank duplicates -> two ranks stored the same virtual
+    page (SPMD allocation broken)
+  - page-norm near-zero stripe -> part of the sharded scratch never got
+    written (missing all_gather contribution)
+  - scratch-mapping mismatch -> the read-side gather built a wrong scratch
+  - scratch-mapping all-match -> FIA consumes identical KV, so the bug is
+    in FIA's handling of the new block_table metadata
   - everything matches           -> corruption happens further downstream
 """
 
@@ -27,6 +36,22 @@ import torch
 
 ATOL = 1e-2
 RTOL = 1e-2
+
+
+def infer_page_size(dumps):
+    """The FIA kv_k rows are pages: [pages, page_size, ...]."""
+    for _, d in dumps:
+        t = d.get("kv_k")
+        if torch.is_tensor(t) and t.dim() >= 3:
+            return int(t.shape[1])
+    return None
+
+
+def expected_physical(virtual_loc, p, c):
+    """Independently derived virtual->local-physical projection:
+    virtual page l lives at 1-based local page ceil(l / c), same offset."""
+    v = virtual_loc.to(torch.int64)
+    return ((v // p + c - 1) // c) * p + v % p
 
 
 def stats(t):
@@ -135,8 +160,10 @@ def kv_src_align(default, sharded):
     virtual row each row holds. Virtual rows are layout-independent, so
     any mismatch means the gathered KV itself is wrong (all_gather /
     reorder), not the pool scatter (already proven by the self-checks)."""
-    print("== write-source alignment [default pid %s] vs [sharded pid %s]"
-          % (default.get("pid"), sharded.get("pid")))
+    print("== write-source alignment [default pid %s rank %s] vs "
+          "[sharded pid %s rank %s]"
+          % (default.get("pid"), default.get("cp_rank"),
+             sharded.get("pid"), sharded.get("cp_rank")))
     for key in ("virtual_loc", "kv_src_k", "kv_src_v"):
         if key not in default or key not in sharded:
             print("   %s missing in one dump, skipped" % key)
@@ -154,6 +181,140 @@ def kv_src_align(default, sharded):
     si = torch.tensor(matched)
     print("   kv_src_k: %s" % fmt_pair(default["kv_src_k"][di], sharded["kv_src_k"][si]))
     print("   kv_src_v: %s" % fmt_pair(default["kv_src_v"][di], sharded["kv_src_v"][si]))
+
+
+def write_audit(write_list, p, c):
+    """Validate the write dumps against the SPMD contract using their
+    runtime ground truth (logical_idx / virtual_loc / physical_rows).
+
+    Contract (zigzag_sharded.py header): virtual id = l*p+off with a
+    1-based virtual page l; page l belongs to rank (l-1) % c and lives at
+    physical row ceil(l/c)*p + off. These numbers are what actually ran,
+    so violations are real even if static derivation disagrees.
+    """
+    if p is None or not write_list:
+        print("== write-audit: skipped (page size unknown or no dumps)")
+        return
+    have = []
+    for fname, d in write_list:
+        vl = d.get("virtual_loc")
+        pr = d.get("physical_rows")
+        if not torch.is_tensor(vl) or not torch.is_tensor(pr):
+            print("== write-audit [%s]: virtual_loc/physical_rows missing, skipped" % fname)
+            continue
+        have.append((int(d.get("cp_rank") or 0), d))
+        print("== write-audit [%s] (pid %s, cp_rank %s/%s, %d rows)"
+              % (fname, d.get("pid"), d.get("cp_rank"), d.get("cp_size"),
+                 vl.shape[0]))
+        exp = expected_physical(vl, p, c)
+        n = vl.shape[0]
+        li = d.get("logical_idx")
+        print("   row | logical | virtual(page,off) | physical | expected")
+        for i in range(min(4, n)):
+            v = int(vl[i])
+            print("   %3d | %7s | %6d(%3d,%3d) | %8d | %8d"
+                  % (i,
+                     int(li[i]) if torch.is_tensor(li) else -1,
+                     v // p, v % p, v,
+                     int(pr[i]), int(exp[i])))
+        l = vl.to(torch.int64) // p
+        own_bad = int(((l - 1) % c != int(d.get("cp_rank") or 0)).sum().item())
+        proj_bad = int((exp != pr.to(torch.int64)).sum().item())
+        print("   ownership violations: %d/%d rows ((page-1)%%c != rank)"
+              % (own_bad, n))
+        print("   projection violations: %d/%d rows (ceil(page/c)*p+off != physical_rows)"
+              % (proj_bad, n))
+        if torch.is_tensor(li) and li.numel():
+            print("   logical_idx range: [%d, %d]" % (int(li.min()), int(li.max())))
+    if len(have) >= 2:
+        print("   -- cross-rank SPMD --")
+        union = torch.cat([d["virtual_loc"].to(torch.int64) for _, d in have])
+        dup = union.numel() - int(torch.unique(union).numel())
+        print("   virtual_loc duplicates across ranks: %d (must be 0)" % dup)
+
+
+def page_norm_table(fia, label):
+    """Per-page norm of the FIA-visible KV rows (each row is one page).
+
+    A stripe of near-zero pages in the sharded scratch shows exactly which
+    rank's pool pages never landed, which explains a sharded/default global
+    norm ratio near 0.5."""
+    if fia is None:
+        return
+    print("== page-norm [%s]" % label)
+    for key in ("kv_k", "kv_v"):
+        t = fia.get(key)
+        if not torch.is_tensor(t) or t.dim() < 2:
+            print("   %s: missing, skipped" % key)
+            continue
+        norms = t.float().flatten(1).norm(dim=1)
+        zero_mask = norms < 1e-6
+        zero = int(zero_mask.sum().item())
+        print("   %s: %d pages, %d near-zero" % (key, norms.numel(), zero))
+        if zero:
+            print("   %s: near-zero pages: %s"
+                  % (key, zero_mask.nonzero().flatten().tolist()))
+        print("   %s: first-8 norms: %s"
+              % (key, ", ".join("%.3e" % x for x in norms[:8].tolist())))
+
+
+def scratch_mapping_check(fia_def, fia_shd, c):
+    """Decisive read-side test: for logical column j the sharded round hands
+    FIA scratch page new_bt[j] while the default round hands pool page
+    bt[j]; both pages must hold the same logical page token-for-token.
+
+    All-match      -> the KV FIA consumes is identical; the bug is in FIA's
+                      consumption of the new metadata.
+    Any mismatch   -> the read-side gather built a wrong scratch; the
+                      page-norm table above characterizes the pattern."""
+    if fia_def is None or fia_shd is None:
+        return
+    bt0 = fia_def.get("block_table")
+    nbt = fia_shd.get("block_table")
+    if not torch.is_tensor(bt0) or not torch.is_tensor(nbt):
+        print("== scratch-mapping: skipped (block_table missing)")
+        return
+    print("== scratch-mapping (logical column j: default pool page bt[j] "
+          "vs scratch page new_bt[j])")
+    cols = min(bt0.shape[-1], nbt.shape[-1])
+    dp = bt0.reshape(-1)[:cols].to(torch.int64)
+    sp = nbt.reshape(-1)[:cols].to(torch.int64)
+    if c:
+        max_slots = nbt.shape[-1] // c
+        pred = (torch.arange(cols) % c) * max_slots + torch.arange(cols) // c
+        bad = int((pred.to(torch.int64) != sp).sum().item())
+        print("   new_bt structure: %d/%d columns off the (j%%c)*%d+j//c formula"
+              % (bad, cols, max_slots))
+    dk, dv = fia_def.get("kv_k"), fia_def.get("kv_v")
+    nk, nv = fia_shd.get("kv_k"), fia_shd.get("kv_v")
+    if (not torch.is_tensor(dk) or not torch.is_tensor(nk)
+            or dk.dim() < 3 or nk.dim() < 3):
+        print("   kv_k missing or not paged; skipped")
+        return
+    valid = (dp >= 0) & (dp < dk.shape[0]) & (sp >= 0) & (sp < nk.shape[0])
+    print("   comparable columns: %d/%d (out-of-range masked)"
+          % (int(valid.sum().item()), cols))
+    for name, a_all, b_all in (("k", dk, nk), ("v", dv, nv)):
+        if not torch.is_tensor(a_all) or not torch.is_tensor(b_all):
+            print("   %s: missing, skipped" % name)
+            continue
+        if not bool(valid.any()):
+            print("   %s: no comparable columns" % name)
+            continue
+        a = a_all[dp[valid]].float().flatten(1)
+        b = b_all[sp[valid]].float().flatten(1)
+        d = (a - b).abs()
+        tol = ATOL + RTOL * b.abs()
+        bad = int((d > tol).sum().item())
+        bad_cols = (d > tol).sum(dim=1).nonzero().flatten().tolist()
+        amax = d.amax(dim=1)
+        print("   %s: mismatch=%d/%d elems, bad columns: %s"
+              % (name, bad, a.numel(), bad_cols[:16]))
+        print("   %s: first-8 column amax: %s"
+              % (name, ", ".join("%.3e" % x for x in amax[:8].tolist())))
+        if not bad_cols:
+            print("   %s: all comparable columns MATCH -> FIA-visible KV is "
+                  "identical; suspect FIA's consumption of new_bt" % name)
 
 
 def verdict(has_default, has_sharded, fia_default, fia_sharded):
@@ -182,8 +343,10 @@ def verdict(has_default, has_sharded, fia_default, fia_sharded):
         print("   attn_out differs while q and metadata match.")
         print("   -> if the write-source alignment above mismatches: the "
               "gathered KV itself is wrong (all_gather / reorder bug).")
-        print("   -> if it matches: the pool scatter is proven correct, so "
-              "the FIA read-side page mapping is the suspect.")
+        print("   -> if scratch-mapping matched: FIA's consumption of the "
+              "sharded metadata (new_bt / my_pages pairing) is the bug.")
+        print("   -> if scratch-mapping mismatched: the read-side gather "
+              "built a wrong scratch; page-norm shows which pages are bad.")
         return
     print("   All dumped quantities match within tolerance; the corruption "
           "lies further downstream (transfer / D-side / sampler).")
@@ -221,8 +384,31 @@ def main():
         print("== cross-round: fia dumps incomplete (default=%d sharded=%d)"
               % (len(fia_default), len(fia_sharded)))
 
+    p = infer_page_size(dumps)
+    c = None
+    for _, d in dumps:
+        if d.get("cp_size"):
+            c = int(d["cp_size"])
+            break
+    if p is not None and c:
+        print("== geometry: page_size=%d cp_size=%d" % (p, c))
+        write_audit(write_default, p, c)
+        write_audit(write_sharded, p, c)
+
+    if fia_default and fia_sharded:
+        page_norm_table(fia_default[0], "default pid %s" % fia_default[0].get("pid"))
+        page_norm_table(fia_sharded[0], "sharded pid %s" % fia_sharded[0].get("pid"))
+        scratch_mapping_check(fia_default[0], fia_sharded[0], c)
+
     if write_default and write_sharded:
-        kv_src_align(write_default[0][1], write_sharded[0][1])
+        def by_rank(lst):
+            out = {}
+            for _, d in lst:
+                out[int(d.get("cp_rank") or 0)] = d
+            return out
+        wd, ws = by_rank(write_default), by_rank(write_sharded)
+        for r in sorted(set(wd) & set(ws)):
+            kv_src_align(wd[r], ws[r])
 
     verdict(
         bool(write_default), bool(write_sharded),
