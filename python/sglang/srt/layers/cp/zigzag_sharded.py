@@ -48,7 +48,12 @@ from typing import Any, Optional
 
 import torch
 
-from sglang.srt.layers.cp.base import ContextParallelStrategyKind
+from sglang.srt.layers.cp.base import (
+    ContextParallelStrategyKind,
+    cp_debug_dump,
+    cp_debug_dump_pending,
+    cp_debug_dump_rows,
+)
 from sglang.srt.layers.cp.utils import get_cp_sharded_padded_cache_transfer_indices
 from sglang.srt.layers.cp.zigzag import ZigzagCPStrategy
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
@@ -128,17 +133,42 @@ class ZigzagShardedPaddedCPStrategy(ZigzagCPStrategy):
         key_cache_full, value_cache_full = self.gather_kv_cache(
             kv_cache, forward_batch
         ).split([k_dim, v_dim], dim=-1)
-        gather_idx, _, rows = self._owned_write_rows(forward_batch)
+        gather_idx, virtual_loc, rows = self._owned_write_rows(forward_batch)
+        k_owned = key_cache_full[gather_idx].contiguous()
+        v_owned = value_cache_full[gather_idx].contiguous()
         get_kv_layers().layer(layer.layer_id).store(
             layer,
             # rows are projected physical ids produced outside any write
             # plan, hence explicitly marked physical.
             KVWriteLoc(rows, physical=True),
-            key_cache_full[gather_idx].contiguous(),
-            value_cache_full[gather_idx].contiguous(),
+            k_owned,
+            v_owned,
             layer.k_scale,
             layer.v_scale,
         )
+        # Debug dump: the owned write rows with their virtual->physical
+        # projection and the pool rows they landed at, for the sharded-layout
+        # write-side check (cross-rank union vs the default-layout dump).
+        n = int(forward_batch.attn_cp_metadata.total_seq_lens)
+        if cp_debug_dump_pending("cpdump_write_sharded", n):
+            rows_n = min(cp_debug_dump_rows(), int(rows.shape[0]))
+            pool_k, pool_v = get_kv_layers().layer(layer.layer_id).kv()
+            cp_debug_dump(
+                "cpdump_write_sharded",
+                n,
+                {
+                    "logical_idx": gather_idx[:rows_n],
+                    "virtual_loc": virtual_loc[:rows_n],
+                    "physical_rows": rows[:rows_n],
+                    "kv_src_k": k_owned[:rows_n],
+                    "kv_src_v": v_owned[:rows_n],
+                    "pool_k": pool_k[rows[:rows_n]],
+                    "pool_v": pool_v[rows[:rows_n]],
+                },
+                layer_id=layer.layer_id,
+                cp_rank=self.cp_rank,
+                cp_size=self.cp_size,
+            )
 
     def materialize_full_mla_kv(
         self, forward_batch, layer: Any, k_nope: Any, k_rope: Any

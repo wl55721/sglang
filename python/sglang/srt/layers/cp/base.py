@@ -24,18 +24,23 @@ The strategy implementation is split across:
 
 from __future__ import annotations
 
+import logging
+import os
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Callable, List, Literal, Optional, Tuple
 
+import torch
+
 from sglang.srt.arg_groups.cp_kv_layout_registry import (
     ContextParallelStrategyKind,
     _REGISTERED_CP_KV_LAYOUTS,
     register_cp_kv_layout,  # noqa: F401  (re-exported for platform modules and tests)
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_parallel, get_schedule
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -353,3 +358,77 @@ def is_zigzag() -> bool:
 
 def is_interleave() -> bool:
     return get_cp_strategy_kind() == ContextParallelStrategyKind.INTERLEAVE
+
+
+# ---------------------------------------------------------------------------
+# SGLANG_DEBUG_CP_DUMP: one-shot KV intermediate dumps for the zigzag CP
+# layouts (sharded-padded correctness debugging). Call sites live in the
+# materialize write paths and the Ascend FIA CP closure; each fires once per
+# process and tag, on the first call whose token count reaches the threshold.
+# ---------------------------------------------------------------------------
+
+_CP_DUMP_FIRED: set = set()
+
+_cp_dump_logger = logging.getLogger(__name__)
+
+
+def cp_debug_dump_rows() -> int:
+    """Row budget the dump call sites slice payload tensors to."""
+    return envs.SGLANG_DEBUG_CP_DUMP_ROWS.get()
+
+
+def cp_debug_dump_pending(tag: str, num_tokens: int) -> bool:
+    """Whether the dump for ``tag`` would fire on this call.
+
+    True once per process and tag, on the first call whose ``num_tokens``
+    reaches ``SGLANG_DEBUG_CP_DUMP_MIN_TOKENS``; call sites use it to skip
+    payload work on every other call.
+    """
+    if not envs.SGLANG_DEBUG_CP_DUMP.get():
+        return False
+    if tag in _CP_DUMP_FIRED:
+        return False
+    return num_tokens >= envs.SGLANG_DEBUG_CP_DUMP_MIN_TOKENS.get()
+
+
+def cp_debug_dump(
+    tag: str,
+    num_tokens: int,
+    payload: dict,
+    *,
+    layer_id: int,
+    cp_rank: int,
+    cp_size: int,
+) -> None:
+    """Persist one ``SGLANG_DEBUG_CP_DUMP`` snapshot as a ``.pt`` file.
+
+    ``payload`` maps names to tensors (moved to CPU) or scalars. The file name
+    carries the tag, layer id and CP rank so the per-rank dumps of one run
+    stay together and runs of different layouts stay apart.
+    """
+    if not cp_debug_dump_pending(tag, num_tokens):
+        return
+    _CP_DUMP_FIRED.add(tag)
+    dump = {
+        "tag": tag,
+        "num_tokens": int(num_tokens),
+        "layer_id": int(layer_id),
+        "cp_rank": int(cp_rank),
+        "cp_size": int(cp_size),
+        "page_size": get_schedule().page_size,
+    }
+    for name, value in payload.items():
+        dump[name] = value.detach().cpu() if isinstance(value, torch.Tensor) else value
+    directory = envs.SGLANG_DEBUG_CP_DUMP_DIR.get()
+    os.makedirs(directory, exist_ok=True)
+    path = os.path.join(directory, f"{tag}_L{layer_id}_rank{cp_rank}.pt")
+    torch.save(dump, path)
+    _cp_dump_logger.info(
+        "CP debug dump %s: %s (layer %d, rank %d/%d, %d tokens)",
+        tag,
+        path,
+        layer_id,
+        cp_rank,
+        cp_size,
+        num_tokens,
+    )

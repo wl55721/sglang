@@ -47,6 +47,9 @@ from sglang.srt.layers.cp.base import (
     ContextParallelStrategy,
     ContextParallelStrategyKind,
     CPAttentionBackendKind,
+    cp_debug_dump,
+    cp_debug_dump_pending,
+    cp_debug_dump_rows,
 )
 from sglang.srt.layers.cp.padding import pad_local_rows
 from sglang.srt.layers.dp_attention import (
@@ -524,6 +527,27 @@ class ZigzagCPStrategy(ContextParallelStrategy):
             layer.k_scale,
             layer.v_scale,
         )
+        # Debug dump: the gathered full-sequence KV and the pool rows it
+        # landed at, for the default-layout baseline comparison.
+        n = int(forward_batch.attn_cp_metadata.total_seq_lens)
+        if cp_debug_dump_pending("cpdump_write_default", n):
+            rows_n = min(cp_debug_dump_rows(), n)
+            loc = forward_batch.out_cache_loc[:rows_n].to(torch.int64)
+            pool_k, pool_v = get_kv_layers().layer(layer.layer_id).kv()
+            cp_debug_dump(
+                "cpdump_write_default",
+                n,
+                {
+                    "virtual_loc": loc,
+                    "kv_src_k": key_cache_full[:rows_n],
+                    "kv_src_v": value_cache_full[:rows_n],
+                    "pool_k": pool_k[loc],
+                    "pool_v": pool_v[loc],
+                },
+                layer_id=layer.layer_id,
+                cp_rank=self.cp_rank,
+                cp_size=self.cp_size,
+            )
 
     def materialize_full_mla_kv(
         self, forward_batch, layer: Any, k_nope: Any, k_rope: Any
