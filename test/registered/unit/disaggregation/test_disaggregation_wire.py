@@ -57,7 +57,11 @@ from sglang.srt.disaggregation.mooncake.peer_info import (
     KVArgsRegisterInfo,
     TransferInfo,
 )
-from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
+from sglang.srt.disaggregation.mooncake.transport import (
+    _MEMFABRIC_ALIGN,
+    MooncakeTransport,
+    Registration,
+)
 from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
 from sglang.srt.disaggregation.mooncake.wire.v1 import MooncakeExport
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
@@ -1610,8 +1614,10 @@ class TestQwen4StateWire(unittest.TestCase):
             kv_data_lens=[],
             aux_data_ptrs=[],
             aux_data_lens=[],
-            # 6 layers, 3 producers.
-            state_data_ptrs=[[100, 101, 102, 103, 104, 105]],
+            # 6 layers, 3 producers. The live ptrs stay apart: touching
+            # regions merge into one engine run, which would hide whether
+            # the zero-length entries were skipped.
+            state_data_ptrs=[[100, 101, 102, 10000, 10101, 20000]],
             state_data_lens=[[4096, 0, 0, 4096, 0, 4096]],
             gpu_id=0,
         )
@@ -1619,7 +1625,7 @@ class TestQwen4StateWire(unittest.TestCase):
         mgr.transport = MooncakeTransport(engine=engine)
         mgr._local_keys = BufferKeys.for_buffers([], [], mgr.kv_args.state_data_ptrs)
         mgr.register_buffer_to_engine()
-        engine.batch_register.assert_called_once_with([100, 103, 105], [4096] * 3)
+        engine.batch_register.assert_called_once_with([100, 10000, 20000], [4096] * 3)
 
     def test_dsa_tail_send_skips_layers_that_were_not_registered(self):
         """A zero-row index-K layer is skipped at registration, so the DSA tail
@@ -1919,6 +1925,109 @@ class TestQwen4StateWire(unittest.TestCase):
                 dst_attn_tp_size=2,
                 local_tp_rank_in_group=0,
             )
+
+
+class TestMooncakeTransportEngineRuns(CustomTestCase):
+    """MooncakeTransport registers touching regions as merged engine runs.
+
+    Ascend MemFabric rejects per-layer slices cut at unaligned offsets
+    (HcommMemReg "driver error: internal error"), so the engine receives
+    covering runs rounded to 2 MiB bounds while each key keeps its own
+    (ptr, length) for write addressing.
+    """
+
+    def test_touching_regions_merge_into_one_engine_run(self):
+        keys = BufferKeys.for_buffers([], [], [[0x1000, 0x1100, 0x1200]])
+        engine = Mock()
+        transport = MooncakeTransport(engine=engine)
+        transport.register_all(
+            [
+                Registration(key=key, ptr=ptr, length=0x100, device=0)
+                for key, ptr in zip(keys.state[0], (0x1000, 0x1100, 0x1200))
+            ]
+        )
+        engine.batch_register.assert_called_once_with([0x1000], [0x300])
+
+    def test_npu_runs_are_aligned_to_2mib_bounds(self):
+        engine = Mock()
+        with patch(
+            "sglang.srt.disaggregation.mooncake.transport.is_npu", return_value=True
+        ):
+            transport = MooncakeTransport(engine=engine)
+        self.assertEqual(transport._align, _MEMFABRIC_ALIGN)
+        keys = BufferKeys.for_buffers([], [], [[0x200100]])
+        transport.register_all(
+            [
+                Registration(
+                    key=keys.state[0][0], ptr=0x200100, length=0x200000, device=0
+                )
+            ]
+        )
+        # [0x200100, 0x400100) rounds to the 2 MiB range [0x200000, 0x600000),
+        # while the key keeps its raw region for write addressing.
+        engine.batch_register.assert_called_once_with([0x200000], [0x400000])
+        self.assertEqual(
+            transport._registrations[keys.state[0][0]], (0x200100, 0x200000)
+        )
+
+    def test_deregistering_one_of_two_keys_sharing_a_region_keeps_it(self):
+        keys = BufferKeys.for_buffers([], [], [[0x1000], [0x1000]])
+        engine = Mock()
+        transport = MooncakeTransport(engine=engine)
+        transport.register_all(
+            [
+                Registration(key=key, ptr=0x1000, length=0x100, device=0)
+                for key in keys.state[0]
+            ]
+        )
+        engine.batch_register.assert_called_once_with([0x1000], [0x100])
+        transport.deregister([keys.state[0][0]])
+        engine.batch_deregister.assert_not_called()
+        transport.deregister([keys.state[1][0]])
+        engine.batch_deregister.assert_called_once_with([0x1000])
+
+    def test_partial_deregister_reregisters_the_remaining_cover(self):
+        keys = BufferKeys.for_buffers([], [], [[0x1000, 0x1100]])
+        engine = Mock()
+        transport = MooncakeTransport(engine=engine)
+        transport.register_all(
+            [
+                Registration(key=key, ptr=ptr, length=0x100, device=0)
+                for key, ptr in zip(keys.state[0], (0x1000, 0x1100))
+            ]
+        )
+        transport.deregister([keys.state[0][0]])
+        # The merged run shrank to the surviving region: free the run, then
+        # re-register what is left.
+        self.assertEqual(
+            engine.mock_calls,
+            [
+                call.batch_register([0x1000], [0x200]),
+                call.batch_deregister([0x1000]),
+                call.batch_register([0x1100], [0x100]),
+            ],
+        )
+
+    def test_a_grown_run_is_freed_before_it_is_reregistered(self):
+        keys = BufferKeys.for_buffers([], [], [[0x1000], [0x1100]])
+        engine = Mock()
+        transport = MooncakeTransport(engine=engine)
+        transport.register_all(
+            [Registration(key=keys.state[0][0], ptr=0x1000, length=0x100, device=0)]
+        )
+        transport.register_all(
+            [Registration(key=keys.state[1][0], ptr=0x1100, length=0x100, device=0)]
+        )
+        # Re-registering over a live region fails in the engine, so the old
+        # run is freed before the grown one is added.
+        self.assertEqual(
+            engine.mock_calls,
+            [
+                call.batch_register([0x1000], [0x100]),
+                call.batch_deregister([0x1000]),
+                call.batch_register([0x1000], [0x200]),
+            ],
+        )
 
 
 class _MemcpyNixlAgent:
