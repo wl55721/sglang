@@ -66,9 +66,6 @@ from sglang.srt.layers.attention.dsa.utils import (
 )
 from sglang.srt.layers.cp.base import (
     CPAttentionBackendKind,
-    cp_debug_dump,
-    cp_debug_dump_pending,
-    cp_debug_dump_rows,
     get_cp_strategy,
     is_cp_sharded_padded,
 )
@@ -2361,10 +2358,6 @@ class AscendAttnBackend(AttentionBackend):
         new_bt = torch.where(
             cols[None, :] < pages[:, None], pos, torch.zeros_like(pos)
         )
-        # Debug-dump aid: keep the pool-side virtual-page table this read
-        # consumed, so the FIA dump can show the read's id space next to
-        # the write's (loc_pages) and the scratch table (new_bt).
-        self._cp_sharded_pool_bt = bt[:4].contiguous()
         return k_scratch, v_scratch, new_bt.to(bt.dtype)
 
     def do_cp_attn_fia(
@@ -2397,7 +2390,6 @@ class AscendAttnBackend(AttentionBackend):
             sharded_view = self._cp_sharded_gather_read(
                 k_cache, v_cache, layer, forward_batch, cp_strategy
             )
-        dump_fired = False
 
         def _fia_cp_attn(q_chunk, cu_seqlens_q_cp, cache_seqlens_cp, max_seqlen_q_cp):
             # The strategy passes cu_seqlens_q (with a leading 0) and plain KV
@@ -2429,40 +2421,6 @@ class AscendAttnBackend(AttentionBackend):
                 actual_seq_lengths=cu_seqlens_q_cp[1:].tolist(),
                 actual_seq_lengths_kv=cache_seqlens_cp.tolist(),
             )[0]
-            # Debug dump: the exact FIA input view (rebuilt scratch under a
-            # sharded layout, the pool itself otherwise) and the raw FIA
-            # output, for the default-vs-sharded comparison.
-            nonlocal dump_fired
-            if not dump_fired:
-                n = int(forward_batch.attn_cp_metadata.total_seq_lens)
-                if cp_debug_dump_pending("cpdump_fia", n):
-                    dump_fired = True
-                    rows_n = min(cp_debug_dump_rows(), int(q_chunk.shape[0]))
-                    cp_debug_dump(
-                        "cpdump_fia",
-                        n,
-                        {
-                            "sharded": sharded_view is not None,
-                            "q": q_chunk[:rows_n].contiguous(),
-                            "cu_seqlens_q": cu_seqlens_q_cp,
-                            "cache_seqlens_kv": cache_seqlens_cp,
-                            "max_seqlen_q": max_seqlen_q_cp,
-                            "kv_k": k_cache_paged[:rows_n].contiguous(),
-                            "kv_v": v_cache_paged[:rows_n].contiguous(),
-                            "block_table": block_table[:4].contiguous(),
-                            # The pool-side virtual-page table the sharded
-                            # scratch read consumed (None on the default path).
-                            "pool_bt": (
-                                getattr(self, "_cp_sharded_pool_bt", None)
-                                if sharded_view is not None
-                                else None
-                            ),
-                            "attn_out": attn_out[:rows_n].contiguous(),
-                        },
-                        layer_id=layer.layer_id,
-                        cp_rank=cp_strategy.cp_rank,
-                        cp_size=cp_strategy.cp_size,
-                    )
             return attn_out
 
         q_cp = q.contiguous().view(-1, layer.tp_q_head_num, layer.qk_head_dim)

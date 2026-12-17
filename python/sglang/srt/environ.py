@@ -574,15 +574,6 @@ class Envs:
     # NaN-fill the unified memory pool at boot (debug repro switch).
     SGLANG_DEBUG_POISON_POOL = EnvBool(False)
     SGLANG_DEBUG_REVERT_PR = EnvInt(0)
-    # Dump zigzag-CP KV intermediates (sharded-padded vs default layout
-    # debugging): the gathered write source with its pool readback, and the
-    # FIA input view plus its raw output. One dump per tag, on the first
-    # attention layer of the first extend batch whose token count reaches
-    # SGLANG_DEBUG_CP_DUMP_MIN_TOKENS (set it above the warmup length).
-    SGLANG_DEBUG_CP_DUMP = EnvBool(False)
-    SGLANG_DEBUG_CP_DUMP_DIR = EnvStr("/tmp/sglang_cp_dump")
-    SGLANG_DEBUG_CP_DUMP_ROWS = EnvInt(64)
-    SGLANG_DEBUG_CP_DUMP_MIN_TOKENS = EnvInt(0)
     SGLANG_PHASE_CHECKER_DEBUG = EnvBool(False)
     SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK = EnvBool(True)
     # Scheduler state checks. BUSY runs the busy pool check (its value also sets

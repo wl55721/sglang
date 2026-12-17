@@ -646,12 +646,15 @@ def _print_benchmark_comparison():
     def _ratio(b, l):
         return f"{l / b:.2f}x" if b and b > 0 else "n/a"
 
+    def _fmt(v):
+        return f"{v:.3f}" if isinstance(v, (int, float)) else "n/a"
+
     print("\n" + "=" * 20 + " baseline vs layout 基准对比 " + "=" * 20)
     print(f"{'指标':<30}{'baseline':>14}{'layout':>14}{'layout/base':>14}")
     for gauge in KV_GAUGES:
         b = baseline["kv_peak"].get(gauge)
         l = layout["kv_peak"].get(gauge)
-        print(f"{gauge:<30}{b!s:>14}{l!s:>14}{_ratio(b, l):>14}")
+        print(f"{gauge:<30}{_fmt(b):>14}{_fmt(l):>14}{_ratio(b, l):>14}")
     for name, label in (
         ("ttft", "TTFT median (s)"),
         ("e2e", "E2E median (s)"),
@@ -666,7 +669,7 @@ def _print_benchmark_comparison():
         for gauge in KV_GAUGES:
             b = baseline["gsm8k"]["kv_peak"].get(gauge)
             l = layout["gsm8k"]["kv_peak"].get(gauge)
-            print(f"{gauge + ' (gsm8k)':<30}{b!s:>14}{l!s:>14}{_ratio(b, l):>14}")
+            print(f"{gauge + ' (gsm8k)':<30}{_fmt(b):>14}{_fmt(l):>14}{_ratio(b, l):>14}")
         b = baseline["gsm8k"].get("output_throughput")
         l = layout["gsm8k"].get("output_throughput")
         if b and l:

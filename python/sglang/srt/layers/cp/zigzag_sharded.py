@@ -46,23 +46,15 @@ workers (a local decode/verify read would miss ``(c-1)/c`` of every group).
 
 from __future__ import annotations
 
-import logging
 from typing import Any, Optional
 
 import torch
 
-from sglang.srt.layers.cp.base import (
-    ContextParallelStrategyKind,
-    cp_debug_dump,
-    cp_debug_dump_pending,
-    cp_debug_dump_rows,
-)
+from sglang.srt.layers.cp.base import ContextParallelStrategyKind
 from sglang.srt.layers.cp.zigzag import ZigzagCPStrategy
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_context import get_kv_layers
 from sglang.srt.runtime_context import get_schedule
-
-logger = logging.getLogger(__name__)
 
 
 class ZigzagShardedPaddedCPStrategy(ZigzagCPStrategy):
@@ -158,51 +150,6 @@ class ZigzagShardedPaddedCPStrategy(ZigzagCPStrategy):
             layer.k_scale,
             layer.v_scale,
         )
-        # Debug dump: the owned write rows with their virtual->physical
-        # projection and the pool rows they landed at, for the sharded-layout
-        # write-side check (cross-rank union vs the default-layout dump).
-        n = int(forward_batch.attn_cp_metadata.total_seq_lens)
-        if cp_debug_dump_pending("cpdump_write_sharded", n):
-            rows_n = min(cp_debug_dump_rows(), int(rows.shape[0]))
-            pool_k, pool_v = get_kv_layers().layer(layer.layer_id).kv()
-            page = get_schedule().page_size
-            cp_debug_dump(
-                "cpdump_write_sharded",
-                n,
-                {
-                    "logical_idx": gather_idx[:rows_n],
-                    "virtual_loc": virtual_loc[:rows_n],
-                    "physical_rows": rows[:rows_n],
-                    "kv_src_k": k_owned[:rows_n],
-                    "kv_src_v": v_owned[:rows_n],
-                    "pool_k": pool_k[rows[:rows_n]],
-                    "pool_v": pool_v[rows[:rows_n]],
-                    # The write plan's page sequence (one int per page of the
-                    # batch's localized out_cache_loc: an owned page at its
-                    # physical row, the rest the sink) ...
-                    "loc_pages": (
-                        forward_batch.out_cache_loc[:n:page].to(torch.int64) // page
-                    ),
-                    # ... and the plan's virtual-page mirror, rank-agnostic:
-                    # the ground truth for cross-rank SPMD comparison.
-                    "virtual_pages": (
-                        forward_batch.out_cache_loc_virtual[:n:page].to(torch.int64)
-                        // page
-                        if getattr(forward_batch, "out_cache_loc_virtual", None)
-                        is not None
-                        else None
-                    ),
-                    # Per-128-token-block non-zero flag of the gathered KV
-                    # source: pinpoints a truncation (e.g. zeros from some
-                    # token on) without dumping the whole tensor.
-                    "src_pages_nz": (
-                        key_cache_full[:n:page].abs().flatten(1).sum(1) > 0
-                    ),
-                },
-                layer_id=layer.layer_id,
-                cp_rank=self.cp_rank,
-                cp_size=self.cp_size,
-            )
 
     def materialize_full_mla_kv(
         self, forward_batch, layer: Any, k_nope: Any, k_rope: Any
