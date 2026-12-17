@@ -133,6 +133,9 @@ def cross_round(a, b):
               % ("block_table", fmt_pair(a["block_table"], b["block_table"])))
         print("   default block_table rows:\n%s" % a["block_table"])
         print("   sharded block_table rows:\n%s" % b["block_table"])
+        pbt = b.get("pool_bt")
+        if torch.is_tensor(pbt):
+            print("   sharded pool-side bt (the scratch read's input):\n%s" % pbt)
     else:
         print("   %-16s: missing, skipped" % "block_table")
     print("   -- raw paged cache rows (physical layouts differ by design; "
@@ -226,6 +229,14 @@ def write_audit(write_list, p, c):
               % (proj_bad, n))
         if torch.is_tensor(li) and li.numel():
             print("   logical_idx range: [%d, %d]" % (int(li.min()), int(li.max())))
+        lp = d.get("loc_pages")
+        if torch.is_tensor(lp) and lp.numel():
+            print("   loc_pages: %s" % lp.tolist())
+        nz = d.get("src_pages_nz")
+        if torch.is_tensor(nz) and nz.numel():
+            zero_at = (~nz).nonzero().flatten().tolist()
+            print("   src_pages_nz: %d/%d pages non-zero; zero pages: %s"
+                  % (int(nz.sum()), nz.numel(), zero_at[:24]))
     if len(have) >= 2:
         print("   -- cross-rank SPMD --")
         union = torch.cat([d["virtual_loc"].to(torch.int64) for _, d in have])

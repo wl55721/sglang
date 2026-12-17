@@ -153,6 +153,7 @@ class ZigzagShardedPaddedCPStrategy(ZigzagCPStrategy):
         if cp_debug_dump_pending("cpdump_write_sharded", n):
             rows_n = min(cp_debug_dump_rows(), int(rows.shape[0]))
             pool_k, pool_v = get_kv_layers().layer(layer.layer_id).kv()
+            page = get_schedule().page_size
             cp_debug_dump(
                 "cpdump_write_sharded",
                 n,
@@ -164,6 +165,18 @@ class ZigzagShardedPaddedCPStrategy(ZigzagCPStrategy):
                     "kv_src_v": v_owned[:rows_n],
                     "pool_k": pool_k[rows[:rows_n]],
                     "pool_v": pool_v[rows[:rows_n]],
+                    # The write's full virtual-page sequence (one int per
+                    # page of the batch's out_cache_loc): the ground truth
+                    # for cross-rank SPMD id-space comparison.
+                    "loc_pages": (
+                        forward_batch.out_cache_loc[:n:page].to(torch.int64) // page
+                    ),
+                    # Per-128-token-block non-zero flag of the gathered KV
+                    # source: pinpoints a truncation (e.g. zeros from some
+                    # token on) without dumping the whole tensor.
+                    "src_pages_nz": (
+                        key_cache_full[:n:page].abs().flatten(1).sum(1) > 0
+                    ),
                 },
                 layer_id=layer.layer_id,
                 cp_rank=self.cp_rank,

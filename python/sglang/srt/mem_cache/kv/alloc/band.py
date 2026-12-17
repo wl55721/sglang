@@ -1754,6 +1754,13 @@ class Band:
                 free_v_pages = free_v_pages_raw
             else:
                 free_v_pages = torch.unique(self.virtual_pages_of(free_v_pages_raw))
+            # Pages in [0, min_page_index) are the arena sink (see clear()): a
+            # free naming them is a ghost release -- padded-token rows or capture
+            # dummies. Drop them here or the sink re-enters the free list, gets
+            # allocated to a request, and every id space derived from the
+            # allocation (CP zigzag-sharded virtual pages) desynchronizes
+            # across the ranks of the shard group.
+            free_v_pages = free_v_pages[free_v_pages >= self.min_page_index]
             # The ids go back at once: the scheduler's write-after-read barrier
             # orders these schedule-stream writes after the forward in flight's
             # shared reads of them. One kernel for the v2p read and both
@@ -3450,6 +3457,9 @@ class FloatBand(Band):
                 free_v_pages = free_v_pages_raw
             else:
                 free_v_pages = torch.unique(self.virtual_pages_of(free_v_pages_raw))
+            # Ghost release guard, as `Band._free_lazy`: the sink pages in
+            # [0, min_page_index) never re-enter the free list.
+            free_v_pages = free_v_pages[free_v_pages >= self.min_page_index]
             # The same fused lookup + tombstones as the END free path avoids
             # three separate launches on each sliding-window retirement. The
             # ids go back at once (see `Band._free_lazy`).

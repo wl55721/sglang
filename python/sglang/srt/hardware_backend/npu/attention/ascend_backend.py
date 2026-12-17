@@ -2361,6 +2361,10 @@ class AscendAttnBackend(AttentionBackend):
         new_bt = torch.where(
             cols[None, :] < pages[:, None], pos, torch.zeros_like(pos)
         )
+        # Debug-dump aid: keep the pool-side virtual-page table this read
+        # consumed, so the FIA dump can show the read's id space next to
+        # the write's (loc_pages) and the scratch table (new_bt).
+        self._cp_sharded_pool_bt = bt[:4].contiguous()
         return k_scratch, v_scratch, new_bt.to(bt.dtype)
 
     def do_cp_attn_fia(
@@ -2446,6 +2450,13 @@ class AscendAttnBackend(AttentionBackend):
                             "kv_k": k_cache_paged[:rows_n].contiguous(),
                             "kv_v": v_cache_paged[:rows_n].contiguous(),
                             "block_table": block_table[:4].contiguous(),
+                            # The pool-side virtual-page table the sharded
+                            # scratch read consumed (None on the default path).
+                            "pool_bt": (
+                                getattr(self, "_cp_sharded_pool_bt", None)
+                                if sharded_view is not None
+                                else None
+                            ),
                             "attn_out": attn_out[:rows_n].contiguous(),
                         },
                         layer_id=layer.layer_id,
