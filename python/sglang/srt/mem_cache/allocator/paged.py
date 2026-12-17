@@ -410,6 +410,12 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         assert len(torch.unique(pages)) == len(pages)
 
     def _release_page_ids(self, *page_ids: torch.Tensor):
+        # Page 0 is the padding sink (see clear()): its slots hold dummy
+        # outputs from padded tokens and the page is never handed out. Any
+        # free of slots [0, page_size) is a ghost release — drop it here or
+        # the sink page re-enters the free list and gets allocated to
+        # requests, desynchronizing the free lists across CP/DPP ranks.
+        page_ids = [ids[ids > 0] for ids in page_ids]
         if self.need_sort:
             self.staged_pages.extend(page_ids)
             self.num_staged_pages += sum(ids.numel() for ids in page_ids)

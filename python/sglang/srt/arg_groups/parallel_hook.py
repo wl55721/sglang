@@ -129,6 +129,40 @@ def handle_context_parallelism(server_args: Any):
                 )
         resolve_cp_tp_group_sharing(server_args, model_config)
 
+        if (
+            cfg.enable_prefill_cp
+            and cfg.cp_kv_layout is not None
+            and cfg.attn_cp_size > 1
+        ):
+            # A sharded --cp-kv-layout is only read back by the Ascend
+            # non-MLA FIA prefill path (do_cp_attn_fia's gather-read).
+            # MLA, DSA, compressed-KV, QSA and hybrid linear-attention
+            # models run their CP attention in other backends / model
+            # layers, which would silently read holes in a pool that
+            # holds only this rank's stripe of every page group.
+            from sglang.srt.configs.model_config import (
+                AttentionArch,
+                is_deepseek_dsa,
+                uses_compressed_kv_attention,
+            )
+            from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
+
+            if (
+                model_config.attention_arch == AttentionArch.MLA
+                or is_deepseek_dsa(hf_config)
+                or uses_compressed_kv_attention(hf_config)
+                or is_qwen_qsa(hf_config)
+                or resolved_view(server_args).enable_cp_tp_group_sharing
+            ):
+                raise ValueError(
+                    f"--cp-kv-layout {cfg.cp_kv_layout} only supports standard "
+                    "MHA/GQA models on the Ascend FIA prefill path: MLA, DSA, "
+                    "compressed-KV, QSA and hybrid linear-attention models "
+                    "read CP attention KV outside the sharded gather-read and "
+                    "would silently read holes. For DSA-family models use "
+                    "--enable-dsa-cache-layer-split instead."
+                )
+
     if cfg.enable_prefill_cp and cfg.cp_strategy is None:
         raise ValueError(
             "--cp-strategy must be set when --enable-prefill-cp is enabled."
@@ -206,6 +240,29 @@ def handle_context_parallelism(server_args: Any):
             "and padded, which --enable-unified-memory does not support; "
             "drop one of them."
         )
+    if is_cp_sharded_padded():
+        # A sharded layout keeps only each rank's stripe of every page group
+        # in the local pool, so any process that decodes locally reads holes.
+        # PD prefill workers only ever extend, and the decode side receives
+        # the full gathered KV over the transfer backend.
+        if cfg.disaggregation_mode != "prefill":
+            raise ValueError(
+                f"--cp-kv-layout {cfg.cp_kv_layout} is only supported on PD "
+                "prefill workers (--disaggregation-mode prefill): a sharded "
+                "pool cannot serve local decode."
+            )
+        if cfg.disaggregation_transfer_backend != "mooncake":
+            raise ValueError(
+                f"--cp-kv-layout {cfg.cp_kv_layout} on NPU requires "
+                "--disaggregation-transfer-backend mooncake; got "
+                f"{cfg.disaggregation_transfer_backend!r}."
+            )
+        if envs.SGLANG_DISAGG_STAGING_BUFFER.get():
+            raise ValueError(
+                f"--cp-kv-layout {cfg.cp_kv_layout} sends sparse page "
+                "positions, which the SGLANG_DISAGG_STAGING_BUFFER staging "
+                "ring's contiguous chunk layout cannot carry."
+            )
 
 
 _KIMI_K3_ARCHS = ("KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration")

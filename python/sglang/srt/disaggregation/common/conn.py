@@ -190,6 +190,10 @@ class PrefillServerInfo:
     decode_allocation_policy: str = "early"
     # Each prefill shard-group rank owns a subset of logical KV pages.
     enable_kv_cache_sharding: bool = False
+    # A sharded --cp-kv-layout prefill: every CP rank holds only one stripe of
+    # every page, so no rank's pool holds a full page and decode must pull
+    # from every prefill CP rank.
+    cp_sharded_kv_layout: bool = False
     stores_to_linker: bool = False
     # None when the prefill predates version negotiation.
     transfer_backend: Optional[str] = None
@@ -398,6 +402,12 @@ class CommonKVManager(BaseKVManager):
         cp_sharded_prefill = self.attn_cp_size > 1 and (
             self.is_hybrid_mla_backend or get_parallel().enable_dsa_cache_layer_split
         )
+        # A sharded --cp-kv-layout keeps one stripe of every page group per
+        # CP rank, so no rank's pool holds a full page: every rank sends its
+        # own pages (the send filter maps them), and none is a dummy.
+        self.cp_sharded_kv_layout = (
+            self.attn_cp_size > 1 and get_parallel().cp_kv_layout is not None
+        )
 
         hybrid_decode_pulls_all_ranks = (
             self.is_hybrid_mla_backend
@@ -407,12 +417,15 @@ class CommonKVManager(BaseKVManager):
         # state and linear-attention head shard r. It transfers as TP rank r of
         # a CP-1 prefill (see register_to_bootstrap), not as a CP replica.
         cp_tp_group_sharing = parallel.enable_cp_tp_group_sharing
-        self.enable_all_cp_ranks_for_transfer = not cp_tp_group_sharing and (
-            envs.SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER.get()
-            or cp_sharded_prefill
-            or hybrid_decode_pulls_all_ranks
-            # No sharded rank holds a full page, so every CP rank sends.
-            or self.kv_shard_size > 1
+        self.enable_all_cp_ranks_for_transfer = self.cp_sharded_kv_layout or (
+            not cp_tp_group_sharing
+            and (
+                envs.SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER.get()
+                or cp_sharded_prefill
+                or hybrid_decode_pulls_all_ranks
+                # No sharded rank holds a full page, so every CP rank sends.
+                or self.kv_shard_size > 1
+            )
         )
         # QSA state is whole or head-sharded on each rank. DSA indexer pages
         # instead need every owner, even when CP and TP share a group.
@@ -2152,6 +2165,10 @@ class CommonKVManager(BaseKVManager):
                 self.enable_all_cp_ranks_for_transfer
                 or info.enable_dsa_cache_layer_split
                 or info.enable_kv_cache_sharding
+                # A sharded --cp-kv-layout prefill keeps only each CP rank's
+                # stripe of every page: decode must pull from every CP rank,
+                # or the non-zero CP ranks wait in Bootstrapping forever.
+                or info.cp_sharded_kv_layout
             )
             if not pull_from_all_cp_ranks:
                 # Only retrieve from prefill CP rank 0 when not using all ranks
@@ -2244,6 +2261,7 @@ class CommonKVManager(BaseKVManager):
             "kv_layout": self.kv_layout,
             "dsv41_spec_layout": self.dsv41_spec_layout,
             "spec_kv_layout": self.spec_kv_layout or None,
+            "cp_sharded_kv_layout": self.cp_sharded_kv_layout,
             "load_balance_method": get_parallel().load_balance_method,
             "enable_dsa_cache_layer_split": get_parallel().enable_dsa_cache_layer_split,
             "enable_kv_cache_sharding": get_parallel().enable_kv_cache_sharding,
@@ -2968,6 +2986,23 @@ class CommonKVSender(BaseKVSender):
                 shard_size=self.kv_mgr.kv_shard_size,
             )
             # Like the scheduler, skip a chunk that is not the last and has nothing to send.
+            if len(kv_indices) == 0 and not is_last_chunk:
+                return kv_indices, index_slice, is_last_chunk, True
+        elif self.kv_mgr.cp_sharded_kv_layout:
+            # A sharded --cp-kv-layout leaves VIRTUAL 1-based page ids in
+            # kv_indices (see disaggregation/prefill.py): page l lives on CP
+            # rank (l-1) % c at local 1-based page ceil(l/c). Keep only this
+            # rank's pages and the full-range positions the decode side
+            # indexes dst_kv_indices with.
+            logical = np.asarray(kv_indices, dtype=np.int64) - 1
+            local_pages, positions = filter_kv_indices_for_shard_rank(
+                kv_indices=logical,
+                index_slice=index_slice,
+                shard_rank=self.kv_mgr.attn_cp_rank,
+                shard_size=self.kv_mgr.attn_cp_size,
+            )
+            kv_indices = (local_pages + 1).astype(np.int32)
+            index_slice = positions
             if len(kv_indices) == 0 and not is_last_chunk:
                 return kv_indices, index_slice, is_last_chunk, True
         elif (
@@ -3827,6 +3862,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.follow_bootstrap_room: Optional[bool] = None
         self.enable_dsa_cache_layer_split: Optional[bool] = None
         self.enable_kv_cache_sharding: Optional[bool] = None
+        self.cp_sharded_kv_layout: Optional[bool] = None
         self.stores_to_linker: Optional[bool] = None
         self.prefill_http_port: Optional[int] = None
         self.decode_allocation_policy = "early"
@@ -4008,6 +4044,11 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 data.get("enable_kv_cache_sharding", False)
             )
 
+        if self.cp_sharded_kv_layout is None:
+            self.cp_sharded_kv_layout = bool(
+                data.get("cp_sharded_kv_layout", False)
+            )
+
         if self.stores_to_linker is None:
             self.stores_to_linker = bool(data.get("stores_to_linker", False))
 
@@ -4084,6 +4125,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 ),
                 enable_dsa_cache_layer_split=bool(self.enable_dsa_cache_layer_split),
                 enable_kv_cache_sharding=bool(self.enable_kv_cache_sharding),
+                cp_sharded_kv_layout=bool(self.cp_sharded_kv_layout),
                 stores_to_linker=bool(self.stores_to_linker),
                 prefill_http_port=self.prefill_http_port,
                 decode_allocation_policy=self.decode_allocation_policy,

@@ -88,3 +88,29 @@ class NPUSRTPlatform(NPUDeviceMixin, SRTPlatform):
         )
 
         destroy_mega_moe_buffers()
+
+
+if hasattr(torch, "npu"):
+    # Register the NPU zigzag sharded-padded KV layout for --cp-kv-layout
+    # before ServerArgs parsing builds the CLI choices (this module is
+    # imported during sglang.srt.platforms package init). Import from the
+    # zero-dependency arg_groups registry, not layers.cp, or importing the
+    # platform would cycle back into half-initialized modules; the factory
+    # lazy-imports the strategy so registration stays lightweight.
+    from sglang.srt.arg_groups.cp_kv_layout_registry import (
+        ContextParallelStrategyKind,
+        register_cp_kv_layout,
+    )
+
+    def _zigzag_sharded_padded_factory(cp_size: int):
+        from sglang.srt.layers.cp.zigzag_sharded import (
+            ZigzagShardedPaddedCPStrategy,
+        )
+
+        return ZigzagShardedPaddedCPStrategy(cp_size=cp_size)
+
+    register_cp_kv_layout(
+        "zigzag-sharded-padded",
+        _zigzag_sharded_padded_factory,
+        kind=ContextParallelStrategyKind.ZIGZAG,
+    )
