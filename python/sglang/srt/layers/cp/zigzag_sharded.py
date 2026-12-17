@@ -21,8 +21,11 @@ every logical page group, so per-rank KV memory drops by roughly
 
 Id-space contract (shared with ``layers/cp/utils.py``):
 
-* ``req_to_token`` / ``out_cache_loc`` hold VIRTUAL ids ``l * p + off``
-  (``l`` = 1-based virtual page, ``p`` = page size, ``off`` in ``[0, p)``).
+* ``req_to_token`` holds VIRTUAL ids ``l * p + off`` (``l`` = 1-based
+  virtual page, ``p`` = page size, ``off`` in ``[0, p)``). The forward's
+  ``out_cache_loc`` is that write window after ``IterationIds.bind``'s
+  rank-local write mapping: an owned row holds its physical row, any other
+  row the sink (0), and ``out_cache_loc_virtual`` keeps the virtual ids.
 * Virtual page ``l`` is owned by CP rank ``(l - 1) % c`` and lives on that
   rank at 1-based physical page ``ceil(l / c)``; the rank-agnostic physical
   token row is ``get_cp_sharded_padded_cache_transfer_indices``'s output
@@ -54,7 +57,6 @@ from sglang.srt.layers.cp.base import (
     cp_debug_dump_pending,
     cp_debug_dump_rows,
 )
-from sglang.srt.layers.cp.utils import get_cp_sharded_padded_cache_transfer_indices
 from sglang.srt.layers.cp.zigzag import ZigzagCPStrategy
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_context import get_kv_layers
@@ -95,10 +97,13 @@ class ZigzagShardedPaddedCPStrategy(ZigzagCPStrategy):
         """The batch's owned gathered-row ids, their virtual ids, and rows.
 
         Row ``i`` of the gathered full-sequence KV is logical position ``i``
-        of the extend batch and carries virtual id ``out_cache_loc[i]``.
-        Ownership comes from the virtual page: page ``l`` belongs to rank
-        ``(l - 1) % c``; the projected physical row is the shared projection
-        helper's output, computed on the owned virtual ids only.
+        of the extend batch. ``IterationIds.bind`` has localized
+        ``out_cache_loc`` into the pool's write plan: an owned row holds its
+        physical row (``ceil(v / c) * p + off`` for its virtual id ``v``),
+        any other row the sink (0), so ownership is ``loc > 0`` and the rows
+        need no further projection. ``out_cache_loc_virtual`` keeps the
+        virtual ids for the dump; without it (a graph replay batch), they
+        are inverted back from the owned rows, whose column is this rank.
         """
         n = int(forward_batch.attn_cp_metadata.total_seq_lens)
         loc = forward_batch.out_cache_loc[:n]
@@ -106,13 +111,20 @@ class ZigzagShardedPaddedCPStrategy(ZigzagCPStrategy):
             f"{self.name}: out_cache_loc has {loc.shape[0]} rows < live "
             f"tokens {n}; padding must sit at the tail of out_cache_loc"
         )
-        page = loc.to(torch.int64) // get_schedule().page_size
-        owned = (page > 0) & ((page - 1) % self.cp_size == self.cp_rank)
+        owned = loc > 0
         gather_idx = torch.nonzero(owned, as_tuple=False).squeeze(-1)
-        virtual_loc = loc[gather_idx]
-        return gather_idx, virtual_loc, get_cp_sharded_padded_cache_transfer_indices(
-            virtual_loc
-        )
+        rows = loc[gather_idx]
+        virtual_loc = getattr(forward_batch, "out_cache_loc_virtual", None)
+        if virtual_loc is not None:
+            virtual_loc = virtual_loc[:n][gather_idx].to(torch.int64)
+        else:
+            p = get_schedule().page_size
+            virtual_loc = (
+                (rows.to(torch.int64) // p - 1) * self.cp_size
+                + 1
+                + self.cp_rank
+            ) * p + rows.to(torch.int64) % p
+        return gather_idx, virtual_loc, rows
 
     def materialize_full_kv(
         self,
@@ -165,11 +177,20 @@ class ZigzagShardedPaddedCPStrategy(ZigzagCPStrategy):
                     "kv_src_v": v_owned[:rows_n],
                     "pool_k": pool_k[rows[:rows_n]],
                     "pool_v": pool_v[rows[:rows_n]],
-                    # The write's full virtual-page sequence (one int per
-                    # page of the batch's out_cache_loc): the ground truth
-                    # for cross-rank SPMD id-space comparison.
+                    # The write plan's page sequence (one int per page of the
+                    # batch's localized out_cache_loc: an owned page at its
+                    # physical row, the rest the sink) ...
                     "loc_pages": (
                         forward_batch.out_cache_loc[:n:page].to(torch.int64) // page
+                    ),
+                    # ... and the plan's virtual-page mirror, rank-agnostic:
+                    # the ground truth for cross-rank SPMD comparison.
+                    "virtual_pages": (
+                        forward_batch.out_cache_loc_virtual[:n:page].to(torch.int64)
+                        // page
+                        if getattr(forward_batch, "out_cache_loc_virtual", None)
+                        is not None
+                        else None
                     ),
                     # Per-128-token-block non-zero flag of the gathered KV
                     # source: pinpoints a truncation (e.g. zeros from some

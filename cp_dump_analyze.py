@@ -231,7 +231,10 @@ def write_audit(write_list, p, c):
             print("   logical_idx range: [%d, %d]" % (int(li.min()), int(li.max())))
         lp = d.get("loc_pages")
         if torch.is_tensor(lp) and lp.numel():
-            print("   loc_pages: %s" % lp.tolist())
+            print("   loc_pages (write plan): %s" % lp.tolist())
+        vp = d.get("virtual_pages")
+        if torch.is_tensor(vp) and vp.numel():
+            print("   virtual_pages (SPMD mirror): %s" % vp.tolist())
         nz = d.get("src_pages_nz")
         if torch.is_tensor(nz) and nz.numel():
             zero_at = (~nz).nonzero().flatten().tolist()
@@ -242,6 +245,10 @@ def write_audit(write_list, p, c):
         union = torch.cat([d["virtual_loc"].to(torch.int64) for _, d in have])
         dup = union.numel() - int(torch.unique(union).numel())
         print("   virtual_loc duplicates across ranks: %d (must be 0)" % dup)
+        mirrors = [d.get("virtual_pages") for _, d in have]
+        if all(torch.is_tensor(m) and m.numel() for m in mirrors):
+            same = all(torch.equal(mirrors[0], m) for m in mirrors[1:])
+            print("   virtual_pages identical across ranks: %s (must be True)" % same)
 
 
 def page_norm_table(fia, label):
