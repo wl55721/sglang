@@ -272,14 +272,16 @@ class _NpuPdSmokeBase:
             "--enable-metrics",
             "--disable-decode-cuda-graph",
             "--disable-prefill-cuda-graph",
+            # 两轮统一禁用 radix cache 以对齐控制变量：sharded layout 的
+            # mem_cache registry gate 本来就要求禁用；若 baseline 轮保留
+            # radix cache，gsm8k 的 5-shot 公共前缀只在 baseline 轮可复用
+            # （命中只省计算但前缀页照样驻留并锁定），会污染 KV 峰值对比。
+            "--disable-radix-cache",
         ]
         if cls.USE_LAYOUT:
             prefill_args += [
                 "--cp-kv-layout",
                 "zigzag-sharded-padded",
-                # A sharded layout forbids radix caching/streaming sessions
-                # (mem_cache registry gate).
-                "--disable-radix-cache",
             ]
         cls.process_prefill = popen_launch_pd_server(
             cls.model,
