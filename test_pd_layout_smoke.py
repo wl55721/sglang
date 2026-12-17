@@ -13,12 +13,20 @@
   1. 把 QWEN3_32B_WEIGHTS_PATH 改成机器上的实际权重路径
   2. python test_pd_layout_smoke.py
      依次自动跑 baseline（KV 全量存）与 layout（zigzag-sharded-padded）两轮，
-     每轮后台采样 KV 峰值 + 发 5 条流式请求记录 TTFT/端到端时延/解码速度，
-     两轮结束后自动打印对比表（cp=2 时 layout 的 KV 峰值应约为 baseline 一半）。
+     每轮先跑 GSM8K 精度评测（量化验证 KV 分片读写正确性），再发 5 条长 prompt
+     流式请求记录 TTFT/端到端时延/解码速度，全程后台采样 KV 峰值，
+     两轮结束后自动打印对比表（cp=2 时 layout 的 KV 峰值应约为 baseline 一半，
+     GSM8K 精度两轮应相当——layout 轮精度崩塌即 KV 分片损坏）。
   3. 只跑其中一轮：python test_pd_layout_smoke.py TestNpuPdLayoutSharded
      （或 TestNpuPdLayoutBaseline）；此时跳过对比表。
+     只跑时延基准不跑 GSM8K：python test_pd_layout_smoke.py \
+         TestNpuPdLayoutSharded.test_pd_smoke_benchmark
 
-注意：两轮会先后完整起停服务器（tearDownClass 已清理），总耗时约为单轮两倍。
+GSM8K 环境变量（可选）：SGLANG_GSM8K_NUM_EXAMPLES / _NUM_THREADS /
+  _MAX_NEW_TOKENS / _NUM_SHOTS / _DATA_PATH（离线 test.jsonl）/ _MIN_ACCURACY。
+
+注意：两轮会先后完整起停服务器（tearDownClass 已清理），总耗时约为单轮两倍
+（GSM8K 评测时间另计，取决于样例数与并发）。
 """
 
 import json
@@ -56,6 +64,16 @@ DECODE_TP = "2"            # decode tp-size
 # 每轮基准压测的请求数与输出长度
 BENCH_REQUESTS = 5
 BENCH_MAX_TOKENS = 200
+
+# GSM8K 精度评测（test_gsm8k_accuracy）：验证 layout 轮 KV 分片读写的量化正确性。
+# 离线环境用 SGLANG_GSM8K_DATA_PATH 指向本地 test.jsonl，否则自动从 GitHub 下载并缓存。
+GSM8K_NUM_EXAMPLES = int(os.environ.get("SGLANG_GSM8K_NUM_EXAMPLES", "200"))
+GSM8K_NUM_THREADS = int(os.environ.get("SGLANG_GSM8K_NUM_THREADS", "64"))
+GSM8K_MAX_NEW_TOKENS = int(os.environ.get("SGLANG_GSM8K_MAX_NEW_TOKENS", "512"))
+GSM8K_NUM_SHOTS = int(os.environ.get("SGLANG_GSM8K_NUM_SHOTS", "5"))
+GSM8K_DATA_PATH = os.environ.get("SGLANG_GSM8K_DATA_PATH", "") or None
+# 精度下限（分片损坏的典型症状是精度崩塌到 ~0；两轮的精确对比看打印的对比表）
+GSM8K_MIN_ACCURACY = float(os.environ.get("SGLANG_GSM8K_MIN_ACCURACY", "0.5"))
 
 # 对比用的 KV 相关指标（取运行期峰值；prefill 侧 metrics 上实际存在的 gauge）
 KV_GAUGES = (
@@ -437,15 +455,14 @@ class _NpuPdSmokeBase:
         e2e = time.perf_counter() - t0
         return "".join(text_parts), ttft, e2e, chunks
 
-    # ------------------------------------------------------------------
-    # tests
-    # ------------------------------------------------------------------
+    def _run_with_kv_sampling(self, fn, settle: float = 2.0):
+        """Run fn() with a background /metrics sampler; return (fn_result, peak).
 
-    def test_pd_smoke_benchmark(self):
+        KV gauges peak while requests run (prefill+transfer), and the pool is
+        freed once they finish, so poll in the background and stop after a
+        settle delay.
+        """
         metrics_url = f"{self.prefill_url}/metrics"
-
-        # Background sampler: KV gauges peak during prefill+transfer, and the
-        # pool is freed once requests finish, so poll while they run.
         stop = threading.Event()
         peak = {}
 
@@ -457,9 +474,37 @@ class _NpuPdSmokeBase:
 
         sampler = threading.Thread(target=_sample, daemon=True)
         sampler.start()
-
-        samples = []
         try:
+            return fn(), peak
+        finally:
+            time.sleep(settle)
+            stop.set()
+            sampler.join(timeout=5)
+
+    def _merge_result(self, patch: dict):
+        """Merge patch into the round's result JSON.
+
+        unittest runs methods alphabetically: test_gsm8k_accuracy writes the
+        gsm8k block first, test_pd_smoke_benchmark appends the benchmark block
+        afterwards; merging keeps both when the whole class runs.
+        """
+        path = _result_path(self.mode)
+        try:
+            with open(path) as f:
+                data = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            data = {"mode": self.mode}
+        data.update(patch)
+        with open(path, "w") as f:
+            json.dump(data, f, indent=2)
+
+    # ------------------------------------------------------------------
+    # tests
+    # ------------------------------------------------------------------
+
+    def test_pd_smoke_benchmark(self):
+        def _run():
+            samples = []
             for i in range(BENCH_REQUESTS):
                 # 每条请求用不同主题的 prompt（长度一致，两轮公平）
                 text, ttft, e2e, tokens = self._chat_stream(
@@ -477,10 +522,9 @@ class _NpuPdSmokeBase:
                     f"ttft={ttft:.3f}s e2e={e2e:.3f}s out_tokens={tokens} "
                     f"decode={tokens / max(e2e - ttft, 1e-6):.1f} tok/s"
                 )
-        finally:
-            time.sleep(2)
-            stop.set()
-            sampler.join(timeout=5)
+            return samples
+
+        samples, peak = self._run_with_kv_sampling(_run)
 
         def _stats(key):
             xs = [s[key] for s in samples]
@@ -511,10 +555,61 @@ class _NpuPdSmokeBase:
         print(f"[{self.mode}] KV gauge peaks during benchmark: {peak}")
         print(f"[{self.mode}] benchmark summary:\n{json.dumps(summary, indent=2)}")
 
-        result = {"mode": self.mode, "kv_peak": peak, "summary": summary}
-        with open(_result_path(self.mode), "w") as f:
-            json.dump(result, f, indent=2)
+        self._merge_result({"kv_peak": peak, "summary": summary})
         print(f"[{self.mode}] results written to {_result_path(self.mode)}")
+
+    def test_gsm8k_accuracy(self):
+        """GSM8K 精度评测：layout 轮 KV 分片读写正确性的量化验收。
+
+        走同一条 sgl-router PD 链路（/v1/completions，与 NPU CI 的
+        GSM8KAscendMixin 同款）；KV 分片错位表现为精度崩塌（≈0），
+        与 baseline 轮对比即可区分"性能差异"与"正确性退化"。
+        """
+        from types import SimpleNamespace
+
+        from sglang.test.run_eval import run_eval
+
+        def _run():
+            args = SimpleNamespace(
+                max_tokens=GSM8K_MAX_NEW_TOKENS,
+                base_url=self.lb_url,
+                model=self.model,
+                eval_name="gsm8k",
+                api="completion",
+                num_examples=GSM8K_NUM_EXAMPLES,
+                num_threads=GSM8K_NUM_THREADS,
+                num_shots=GSM8K_NUM_SHOTS,
+                gsm8k_data_path=GSM8K_DATA_PATH,
+            )
+            return run_eval(args)
+
+        metrics, peak = self._run_with_kv_sampling(_run)
+        accuracy = metrics["score"]
+        print(
+            f"\n[{self.mode}] GSM8K accuracy: {accuracy:.3f} "
+            f"({GSM8K_NUM_EXAMPLES} examples, {GSM8K_NUM_SHOTS}-shot, "
+            f"latency={metrics.get('latency', 0):.1f}s)"
+        )
+        print(f"[{self.mode}] KV gauge peaks during GSM8K eval: {peak}")
+
+        self._merge_result(
+            {
+                "gsm8k": {
+                    "accuracy": accuracy,
+                    "num_examples": GSM8K_NUM_EXAMPLES,
+                    "num_shots": GSM8K_NUM_SHOTS,
+                    "latency": metrics.get("latency"),
+                    "output_throughput": metrics.get("output_throughput"),
+                    "kv_peak": peak,
+                }
+            }
+        )
+        self.assertGreaterEqual(
+            accuracy,
+            GSM8K_MIN_ACCURACY,
+            f"GSM8K accuracy {accuracy:.3f} < {GSM8K_MIN_ACCURACY} in "
+            f"[{self.mode}] round: KV sharded read/write is likely corrupted",
+        )
 
 
 class TestNpuPdLayoutBaseline(_NpuPdSmokeBase, CustomTestCase):
@@ -565,7 +660,23 @@ def _print_benchmark_comparison():
         b = baseline["summary"][name]["median"]
         l = layout["summary"][name]["median"]
         print(f"{label:<30}{b:>14.3f}{l:>14.3f}{_ratio(b, l):>14}")
-    print("（cp=2 时 layout 的 KV 峰值预期约为 baseline 的一半；时延应大致持平）")
+
+    # GSM8K：精度 + 评测期 KV 峰值/吞吐（任一轮缺 gsm8k 结果时跳过该段）
+    if "gsm8k" in baseline and "gsm8k" in layout:
+        for gauge in KV_GAUGES:
+            b = baseline["gsm8k"]["kv_peak"].get(gauge)
+            l = layout["gsm8k"]["kv_peak"].get(gauge)
+            print(f"{gauge + ' (gsm8k)':<30}{b!s:>14}{l!s:>14}{_ratio(b, l):>14}")
+        b = baseline["gsm8k"].get("output_throughput")
+        l = layout["gsm8k"].get("output_throughput")
+        if b and l:
+            print(f"{'gsm8k out tok/s':<30}{b:>14.3f}{l:>14.3f}{_ratio(b, l):>14}")
+        b = baseline["gsm8k"]["accuracy"]
+        l = layout["gsm8k"]["accuracy"]
+        verdict = "OK" if abs(b - l) < 0.02 else "DIFF!"
+        print(f"{'GSM8K accuracy':<30}{b:>14.3f}{l:>14.3f}{verdict:>14}")
+    print("（cp=2 时 layout 的 KV 峰值预期约为 baseline 的一半；时延应大致持平；")
+    print("  GSM8K 精度两轮应相当，layout 轮崩塌 ≈ KV 分片读写损坏）")
 
 
 if __name__ == "__main__":
