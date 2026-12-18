@@ -2149,6 +2149,7 @@ class AscendAttnBackend(AttentionBackend):
         layer,
         actual_seq_qlen,
         actual_seq_lengths_kv,
+        block_table=None,
     ):
         # V2: Q is already sharded to local by the strategy; single sparse-attn
         # call against the full (gathered) KV, no prev/next balance split.
@@ -2162,6 +2163,7 @@ class AscendAttnBackend(AttentionBackend):
                 layer,
                 actual_seq_qlen,
                 actual_seq_lengths_kv,
+                block_table=block_table,
             )
         return self._forward_unquantized_sparse(
             q_nope=q_nope,
@@ -2172,6 +2174,7 @@ class AscendAttnBackend(AttentionBackend):
             scaling=layer.scaling,
             actual_seq_qlen=actual_seq_qlen,
             actual_seq_lengths_kv=actual_seq_lengths_kv,
+            block_table=block_table,
         )
 
     def _forward_unquantized_sparse(
@@ -2185,6 +2188,7 @@ class AscendAttnBackend(AttentionBackend):
         scaling,
         actual_seq_qlen,
         actual_seq_lengths_kv,
+        block_table=None,
     ):
         # Before arch35, sparse attention requires a power-of-two head group.
         # Arch35 supports K3.1's 96 query heads without padding.
@@ -2209,7 +2213,11 @@ class AscendAttnBackend(AttentionBackend):
             actual_seq_lengths_kv=actual_seq_lengths_kv.to(
                 device=q_nope.device, dtype=torch.int32
             ),
-            block_table=self.forward_metadata.block_tables,
+            block_table=(
+                self.forward_metadata.block_tables
+                if block_table is None
+                else block_table
+            ),
             sparse_block_size=1,
             layout_query="TND",
             layout_kv="PA_BSND",
@@ -2228,6 +2236,7 @@ class AscendAttnBackend(AttentionBackend):
         layer,
         actual_seq_qlen,
         actual_seq_lengths_kv,
+        block_table=None,
     ):
         if self.qk_rope_head_dim == 0 and (
             packed_kv.dtype == torch.int8 or is_npu_arch35()
@@ -2246,7 +2255,11 @@ class AscendAttnBackend(AttentionBackend):
                 query_rope=q_pe,
                 packed_kv=packed_kv,
                 sparse_indices=topk_indices,
-                block_table=self.forward_metadata.block_tables,
+                block_table=(
+                    self.forward_metadata.block_tables
+                    if block_table is None
+                    else block_table
+                ),
                 actual_seq_lengths_query=actual_seq_qlen.to(
                     device=q_nope.device, dtype=torch.int32
                 ),
@@ -2276,7 +2289,11 @@ class AscendAttnBackend(AttentionBackend):
             actual_seq_lengths_kv=actual_seq_lengths_kv.to(
                 device=q_nope.device, dtype=torch.int32
             ),
-            block_table=self.forward_metadata.block_tables,
+            block_table=(
+                self.forward_metadata.block_tables
+                if block_table is None
+                else block_table
+            ),
             sparse_block_size=1,
             layout_query="TND",
             layout_kv="PA_BSND",
@@ -2359,6 +2376,72 @@ class AscendAttnBackend(AttentionBackend):
             cols[None, :] < pages[:, None], pos, torch.zeros_like(pos)
         )
         return k_scratch, v_scratch, new_bt.to(bt.dtype)
+
+    def _cp_sharded_gather_read_mla(
+        self,
+        k_nope: torch.Tensor,
+        k_pe: Optional[torch.Tensor],
+        forward_batch: ForwardBatch,
+        cp_strategy,
+    ):
+        """Rebuild the full-sequence paged MLA view from the rank-local stripes.
+
+        The MLA twin of ``_cp_sharded_gather_read``: identical stripe-page
+        math and rewritten block table, but the gathered blocks follow the
+        pool's MLA layout — the latent and RoPE slabs (``k_nope``/``k_pe``),
+        or the single packed record on a store-fp8 pool (``k_pe`` None). The
+        rewritten table keeps the sparse call geometry untouched:
+        ``topk_indices`` stay logical token positions and the per-request KV
+        lengths are untouched, so the sparse operators only see a different
+        (full, scratch) pool and table.
+        """
+        p = self.page_size
+        c = cp_strategy.cp_size
+        rank = cp_strategy.cp_rank
+        bt = self.forward_metadata.block_tables
+        bs, width = bt.shape
+        device = bt.device
+
+        seq_lens = forward_batch.seq_lens[:bs].to(torch.int64)
+        pages = (seq_lens + p - 1) // p
+        max_slots = max(int((int(pages.max()) + c - 1) // c), 1)
+
+        # This rank's local physical page per group (0 = the trash page for
+        # groups it owns no page of); null table entries project to 0 too.
+        page_ids = (bt.to(torch.int64) + c - 1) // c
+        my_cols = torch.arange(max_slots, device=device) * c + rank
+        valid = my_cols[None, :].expand(bs, -1) < pages[:, None]
+        gather_cols = torch.where(valid, my_cols[None, :].expand(bs, -1), 0)
+        my_pages = torch.where(
+            valid, page_ids.gather(1, gather_cols), torch.zeros_like(page_ids[:, 0:1])
+        ).expand(bs, max_slots)
+
+        blocks = [b for b in (k_nope, k_pe) if b is not None]
+        local = [
+            b.view(-1, p, *b.shape[2:])[my_pages.reshape(-1)]
+            .view(bs, max_slots, p, *b.shape[2:])
+            for b in blocks
+        ]
+
+        gathered = []
+        cp_group = get_parallel().attn_cp_group
+        for lcl in local:
+            g = torch.empty(c * lcl.numel(), dtype=lcl.dtype, device=lcl.device)
+            cp_group.all_gather_into_tensor(g, lcl.reshape(-1))
+            gathered.append(g.view(c * bs * max_slots, p, *lcl.shape[2:]))
+
+        cols = torch.arange(width, device=device)
+        rows = torch.arange(bs, device=device)
+        pos = ((cols % c)[None, :] * bs + rows[:, None]) * max_slots + (cols // c)[
+            None, :
+        ]
+        new_bt = torch.where(
+            cols[None, :] < pages[:, None], pos, torch.zeros_like(pos)
+        ).to(bt.dtype)
+
+        while len(gathered) < 2:
+            gathered.append(None)
+        return (*gathered, new_bt)
 
     def do_cp_attn_fia(
         self,
@@ -2564,6 +2647,27 @@ class AscendAttnBackend(AttentionBackend):
             and is_dsa_enable_prefill_cp()
             and forward_batch.attn_cp_metadata is not None
         ):
+            sharded_bt = None
+            if is_cp_sharded_padded():
+                # Under a sharded --cp-kv-layout the local pool holds only
+                # this rank's stripe of every page group; rebuild the
+                # full-sequence view (scratch pool + rewritten table) before
+                # the sparse call, keeping its geometry untouched. The write
+                # side needs no branch here: the model's CP rebuild already
+                # hands forward the gathered full-sequence latents, and the
+                # iteration's write ids localize out_cache_loc to owned
+                # physical rows (the sink elsewhere), so the plain
+                # set_kv_buffer above already stores just the stripes.
+                cp_strategy = get_cp_strategy()
+                assert cp_strategy is not None
+                k_nope, k_pe, sharded_bt = self._cp_sharded_gather_read_mla(
+                    k_nope,
+                    # A packed (store-fp8) pool keeps the whole record in its
+                    # k slab; the sparse call never reads the rope block.
+                    None if self.token_to_kv_pool.dsa_kv_cache_store_fp8 else k_pe,
+                    forward_batch,
+                    cp_strategy,
+                )
             attn_out = self.do_cp_balance_attn(
                 q_nope,
                 k_nope,
@@ -2573,6 +2677,7 @@ class AscendAttnBackend(AttentionBackend):
                 layer,
                 actual_seq_qlen,
                 actual_seq_lengths_kv,
+                block_table=sharded_bt,
             )
             logical_rows = getattr(self.forward_metadata, "cp_query_num_tokens", None)
             if logical_rows is not None:

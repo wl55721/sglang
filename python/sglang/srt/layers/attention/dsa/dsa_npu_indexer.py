@@ -11,6 +11,7 @@ from sglang.srt.layers.attention.dsa.dsa_token_shard_layout import (
     cumulative,
     plan_dsa_token_shard,
 )
+from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import cp_gather_full_sequence_states
 from sglang.srt.layers.dp_attention import attn_tp_all_gather_into_tensor
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
@@ -666,6 +667,41 @@ class DSANPUIndexerMixin:
         # Kimi K2/K3 wrap full-attn + linear backends and the metadata lives
         # on the full-attn side (see the unwrap at the top of forward_npu).
         block_table = attn_backend.forward_metadata.block_tables
+        index_k_scale_view = None
+        if (
+            is_prefill
+            and self.dsa_enable_prefill_cp
+            and forward_batch.attn_cp_metadata is not None
+            and is_cp_sharded_padded()
+        ):
+            # Under a sharded --cp-kv-layout the index pool holds only this
+            # rank's stripe of every page group (same allocation, same write
+            # ids as the main KV), so the raw pool read above misses the other
+            # ranks' rows. Rebuild the full-sequence view (scratch slab +
+            # rewritten table) before the top-k scoring: the selected logical
+            # positions then stay bit-identical to the non-sharded path.
+            cp_strategy = get_cp_strategy()
+            assert cp_strategy is not None
+            if use_quant_indexer:
+                # The quantized indexer scores through a second per-row scale
+                # slab; rebuild it with the same stripe math so the dequant
+                # stays bit-identical too.
+                index_k_scale_view, _, _ = (
+                    attn_backend._cp_sharded_gather_read_mla(
+                        pool.get_index_k_scale_buffer(layer_id),
+                        None,
+                        forward_batch,
+                        cp_strategy,
+                    )
+                )
+            past_key_states, _, block_table = (
+                attn_backend._cp_sharded_gather_read_mla(
+                    past_key_states,
+                    None,
+                    forward_batch,
+                    cp_strategy,
+                )
+            )
         if self.num_init_tokens or self.num_local_tokens:
             return self._forward_npu_lsa_indexer(
                 q.view(-1, self.n_heads, self.head_dim),
@@ -779,7 +815,11 @@ class DSANPUIndexerMixin:
                     key=past_key_states,
                     weights=op_weights,
                     query_dequant_scale=query_scale,
-                    key_dequant_scale=pool.get_index_k_scale_buffer(layer_id),
+                    key_dequant_scale=(
+                        index_k_scale_view
+                        if index_k_scale_view is not None
+                        else pool.get_index_k_scale_buffer(layer_id)
+                    ),
                     actual_seq_lengths_query=actual_seq_lengths_q.to(torch.int32),
                     actual_seq_lengths_key=actual_seq_lengths_kv.to(
                         device=k.device, dtype=torch.int32

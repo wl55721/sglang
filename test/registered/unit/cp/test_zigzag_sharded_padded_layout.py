@@ -321,6 +321,7 @@ class TestPrefillOnlyValidation(CustomTestCase):
             pp_size=1,
             enable_unified_memory=False,
             enable_aiter_allreduce_fusion=False,
+            enable_dsa_cache_layer_split=False,
             disaggregation_mode=disaggregation_mode,
             disaggregation_transfer_backend=transfer_backend,
         )
@@ -422,25 +423,29 @@ class TestConnShardFilter(CustomTestCase):
 
 
 class TestShardedModelGating(CustomTestCase):
-    """MLA / DSA / compressed-KV / QSA / CP-TP-sharing models refuse the
-    sharded layout at startup: their CP attention never reaches the Ascend
-    gather-read and would silently read holes in a sharded pool."""
+    """Non-DSA MLA / compressed-KV / QSA / CP-TP-sharing models refuse the
+    sharded layout at startup: their CP attention never reaches an Ascend
+    gather-read and would silently read holes in a sharded pool. A kpool=1
+    DSA model is accepted on NPU (forward_sparse and the NPU indexer rebuild
+    the full view per layer); off-NPU DSA and kpool>1 stay refused."""
 
     def tearDown(self):
         _reset_strategy()
 
     @staticmethod
-    def _model_config(arch):
+    def _model_config(arch, index_kpool=None):
         from sglang.srt.configs.model_config import AttentionArch
 
         if arch == "mla":
             attention_arch = AttentionArch.MLA
             hf_config = SimpleNamespace(architectures=["Qwen3ForCausalLM"])
         elif arch == "dsa":
-            attention_arch = AttentionArch.MHA
+            attention_arch = AttentionArch.MLA
             hf_config = SimpleNamespace(
                 architectures=["GlmMoeDsaForCausalLM"], index_topk=2048
             )
+            if index_kpool is not None:
+                hf_config.index_kpool = index_kpool
         else:
             attention_arch = AttentionArch.MHA
             hf_config = SimpleNamespace(architectures=["Qwen3ForCausalLM"])
@@ -451,7 +456,7 @@ class TestShardedModelGating(CustomTestCase):
             is_multimodal=False,
         )
 
-    def _handle(self, arch, cp_tp_group_sharing=False):
+    def _handle(self, arch, cp_tp_group_sharing=False, index_kpool=None):
         cfg = SimpleNamespace(
             model_path="/tmp/model",
             enable_prefill_cp=True,
@@ -466,6 +471,7 @@ class TestShardedModelGating(CustomTestCase):
             pp_size=1,
             enable_unified_memory=False,
             enable_aiter_allreduce_fusion=False,
+            enable_dsa_cache_layer_split=False,
             disaggregation_mode="prefill",
             disaggregation_transfer_backend="mooncake",
             enable_cp_tp_group_sharing=cp_tp_group_sharing,
@@ -490,7 +496,7 @@ class TestShardedModelGating(CustomTestCase):
             patch.object(
                 parallel_hook,
                 "model_config_of",
-                lambda args: self._model_config(arch),
+                lambda args: self._model_config(arch, index_kpool),
             ),
         ):
             parallel_hook.handle_context_parallelism(cfg)
@@ -500,8 +506,68 @@ class TestShardedModelGating(CustomTestCase):
             self._handle("mla")
 
     def test_dsa_models_are_rejected(self):
+        # Off-NPU (this CPU host) DSA has no sharded read path.
         with self.assertRaises(ValueError):
             self._handle("dsa")
+
+    def test_npu_kpool1_dsa_model_is_accepted(self):
+        fake_npu = SimpleNamespace(is_npu=True, is_hip=False)
+        with patch.object(parallel_hook, "get_platform", lambda: fake_npu):
+            self._handle("dsa")
+        strategy = get_cp_strategy()
+        self.assertIsInstance(strategy, ZigzagShardedPaddedCPStrategy)
+
+    def test_npu_kpool_compressed_dsa_model_is_rejected(self):
+        fake_npu = SimpleNamespace(is_npu=True, is_hip=False)
+        with patch.object(parallel_hook, "get_platform", lambda: fake_npu):
+            with self.assertRaises(ValueError):
+                self._handle("dsa", index_kpool=4)
+
+    def test_layer_split_is_rejected(self):
+        cfg = SimpleNamespace(
+            model_path="/tmp/model",
+            enable_prefill_cp=True,
+            cp_strategy="zigzag",
+            cp_kv_layout="zigzag-sharded-padded",
+            attn_cp_size=2,
+            attn_dp_size=1,
+            tp_size=2,
+            moe_dp_size=1,
+            ep_size=1,
+            dcp_size=1,
+            pp_size=1,
+            enable_unified_memory=False,
+            enable_aiter_allreduce_fusion=False,
+            enable_dsa_cache_layer_split=True,
+            disaggregation_mode="prefill",
+            disaggregation_transfer_backend="mooncake",
+            enable_cp_tp_group_sharing=False,
+        )
+        from sglang.srt.connector import ConnectorType
+
+        with (
+            patch.object(parallel_hook, "run_hook", lambda fn, args: None),
+            patch.object(
+                parallel_hook,
+                "parse_connector_type",
+                lambda path: ConnectorType.FS,
+            ),
+            patch.object(parallel_hook, "resolving_view", lambda args: cfg),
+            patch.object(parallel_hook, "resolved_view", lambda args: cfg),
+            patch.object(parallel_hook, "declare_resolution", lambda *a, **k: None),
+            patch.object(
+                parallel_hook,
+                "resolve_cp_tp_group_sharing",
+                lambda *a, **k: None,
+            ),
+            patch.object(
+                parallel_hook,
+                "model_config_of",
+                lambda args: self._model_config("gqa"),
+            ),
+        ):
+            with self.assertRaises(ValueError):
+                parallel_hook.handle_context_parallelism(cfg)
 
     def test_cp_tp_group_sharing_is_rejected(self):
         with self.assertRaises(ValueError):

@@ -101,10 +101,14 @@ class InterleaveShardedPaddedCPStrategy(InterleaveCPStrategy):
 
     def materialize_full_mla_kv(
         self, forward_batch, layer: Any, k_nope: Any, k_rope: Any
-    ) -> None:
+    ) -> Any:
         # The parent's MLA gather does not store to the pool, which under
         # rank-local storage would leave every page group missing stripes.
-        # Store the owned stripes, mirroring ZigzagShardedPaddedCPStrategy.
+        # Store the owned stripes, mirroring ZigzagShardedPaddedCPStrategy,
+        # and still return the gathered full-sequence view: the GPU DSA
+        # prefill path consumes it as the attention's activation KV
+        # (``prepare_kv_for_attention``), so the parent's return contract
+        # has to hold under the sharded layout too.
         kv_lora_rank = k_nope.shape[-1]
         latent = torch.cat([k_nope, k_rope], dim=-1).contiguous()
         latent_full = self.gather_kv_cache(latent, forward_batch)
@@ -116,3 +120,4 @@ class InterleaveShardedPaddedCPStrategy(InterleaveCPStrategy):
             latent_owned[..., :kv_lora_rank].contiguous(),
             latent_owned[..., kv_lora_rank:].contiguous(),
         )
+        return latent_full[..., :kv_lora_rank], latent_full[..., kv_lora_rank:]

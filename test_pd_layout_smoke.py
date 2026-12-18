@@ -680,7 +680,7 @@ def _print_benchmark_comparison():
         l = layout["gsm8k"]["accuracy"]
         verdict = "OK" if abs(b - l) < 0.02 else "DIFF!"
         print(f"{'GSM8K accuracy':<30}{b:>14.3f}{l:>14.3f}{verdict:>14}")
-    print("（cp=2 时 layout 的 KV 峰值预期约为 baseline 的一半；时延应大致持平；")
+    print(f"（cp={ATTN_CP_SIZE} 时 layout 的 KV 峰值预期约为 baseline 的一半；时延应大致持平；")
     print("  GSM8K 精度两轮应相当，layout 轮崩塌 ≈ KV 分片读写损坏）")
 
 

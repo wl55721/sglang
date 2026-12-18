@@ -134,33 +134,52 @@ def handle_context_parallelism(server_args: Any):
             and cfg.cp_kv_layout is not None
             and cfg.attn_cp_size > 1
         ):
-            # A sharded --cp-kv-layout is only read back by the Ascend
-            # non-MLA FIA prefill path (do_cp_attn_fia's gather-read).
-            # MLA, DSA, compressed-KV, QSA and hybrid linear-attention
-            # models run their CP attention in other backends / model
-            # layers, which would silently read holes in a pool that
-            # holds only this rank's stripe of every page group.
+            # A sharded --cp-kv-layout is read back by the Ascend
+            # gather-reads: the non-MLA FIA prefill path (do_cp_attn_fia)
+            # and, for the DSA family, the sparse attention's forward_sparse
+            # and the NPU indexer, which rebuild the full view per layer from
+            # the rank-local stripes. Other attention families (dense MLA,
+            # compressed-KV, QSA, hybrid linear attention) run their CP
+            # attention in other backends / model layers, which would
+            # silently read holes in a pool that holds only this rank's
+            # stripe of every page group.
             from sglang.srt.configs.model_config import (
                 AttentionArch,
+                get_dsa_index_kpool,
                 is_deepseek_dsa,
                 uses_compressed_kv_attention,
             )
             from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
 
-            if (
+            dsa_model = is_deepseek_dsa(hf_config)
+            if dsa_model and get_platform().is_npu:
+                # The Ascend sparse prefill path (forward_sparse + the NPU
+                # indexer) rebuilds the full view per layer, so the sharded
+                # layout is allowed. Kpool-compressed DSA models need their
+                # own index-page algebra and stay out for now.
+                if get_dsa_index_kpool(hf_config) != 1:
+                    raise ValueError(
+                        f"--cp-kv-layout {cfg.cp_kv_layout} does not support "
+                        "kpool-compressed DSA models (index_kpool > 1) yet; "
+                        "drop it or use --enable-dsa-cache-layer-split "
+                        "instead."
+                    )
+            elif (
                 model_config.attention_arch == AttentionArch.MLA
-                or is_deepseek_dsa(hf_config)
+                or dsa_model
                 or uses_compressed_kv_attention(hf_config)
                 or is_qwen_qsa(hf_config)
                 or resolved_view(server_args).enable_cp_tp_group_sharing
             ):
                 raise ValueError(
-                    f"--cp-kv-layout {cfg.cp_kv_layout} only supports standard "
-                    "MHA/GQA models on the Ascend FIA prefill path: MLA, DSA, "
-                    "compressed-KV, QSA and hybrid linear-attention models "
-                    "read CP attention KV outside the sharded gather-read and "
-                    "would silently read holes. For DSA-family models use "
-                    "--enable-dsa-cache-layer-split instead."
+                    f"--cp-kv-layout {cfg.cp_kv_layout} only supports "
+                    "standard MHA/GQA models on the Ascend FIA prefill path "
+                    "and kpool=1 DSA models on the Ascend sparse prefill "
+                    "path: dense MLA, compressed-KV, QSA and hybrid "
+                    "linear-attention models read CP attention KV outside "
+                    "the sharded gather-read and would silently read holes. "
+                    "For DSA-family models use --enable-dsa-cache-layer-split "
+                    "instead."
                 )
 
     if cfg.enable_prefill_cp and cfg.cp_strategy is None:
@@ -256,6 +275,20 @@ def handle_context_parallelism(server_args: Any):
                 f"--cp-kv-layout {cfg.cp_kv_layout} on NPU requires "
                 "--disaggregation-transfer-backend mooncake; got "
                 f"{cfg.disaggregation_transfer_backend!r}."
+            )
+        if cfg.enable_dsa_cache_layer_split:
+            raise ValueError(
+                f"--cp-kv-layout {cfg.cp_kv_layout} and "
+                "--enable-dsa-cache-layer-split are mutually exclusive: the "
+                "layer split stores full copies on owner ranks while the "
+                "sharded layout stores per-rank stripes."
+            )
+        if envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.get():
+            raise ValueError(
+                f"--cp-kv-layout {cfg.cp_kv_layout} is not compatible with "
+                "the NPU sparsity-driven KV offload "
+                "(SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD): its attention paths "
+                "read CP attention KV outside the sharded gather-read."
             )
         if envs.SGLANG_DISAGG_STAGING_BUFFER.get():
             raise ValueError(
