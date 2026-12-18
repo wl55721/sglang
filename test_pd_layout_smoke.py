@@ -1,8 +1,8 @@
-"""NPU 单机 PD 冒烟 + layout 前后基准对比：--cp-kv-layout zigzag-sharded-padded。
+"""NPU 单机 PD 冒烟 + layout 前后基准对比：--cp-kv-layout interleave-sharded-padded。
 
 单机分卡 PD 拓扑（不占用四机）：
-  - prefill: gpu 0-1, tp=2, attn_cp_size=2, zigzag CP,
-             layout 轮加 --cp-kv-layout zigzag-sharded-padded
+  - prefill: gpu 0-1, tp=2, attn_cp_size=2, interleave CP,
+             layout 轮加 --cp-kv-layout interleave-sharded-padded
   - decode : gpu 2-3, tp=2（无任何 CP/layout 参数）
   - KV 转移: --disaggregation-transfer-backend mooncake
   - sgl-router (lb, 端口=31000) 做 PD dispatch：同一请求自动发 prefill+decode
@@ -12,7 +12,7 @@
 用法：
   1. 把 QWEN3_32B_WEIGHTS_PATH 改成机器上的实际权重路径
   2. python test_pd_layout_smoke.py
-     依次自动跑 baseline（KV 全量存）与 layout（zigzag-sharded-padded）两轮，
+     依次自动跑 baseline（KV 全量存）与 layout（interleave-sharded-padded）两轮，
      每轮先跑 GSM8K 精度评测（量化验证 KV 分片读写正确性），再发 5 条长 prompt
      流式请求记录 TTFT/端到端时延/解码速度，全程后台采样 KV 峰值，
      两轮结束后自动打印对比表（cp=2 时 layout 的 KV 峰值应约为 baseline 一半，
@@ -89,8 +89,8 @@ def _result_path(mode: str) -> str:
 class _NpuPdSmokeBase:
     """服务器生命周期 + 请求/采样实现；由两个 TestCase 子类按 USE_LAYOUT 混入。"""
 
-    # True = layout 模式（--cp-kv-layout zigzag-sharded-padded）
-    # False = 基线模式（zigzag CP 但 KV 全量存），用于对比
+    # True = layout 模式（--cp-kv-layout interleave-sharded-padded）
+    # False = 基线模式（interleave CP 但 KV 全量存），用于对比
     USE_LAYOUT = True
 
     @classmethod
@@ -260,7 +260,7 @@ class _NpuPdSmokeBase:
             ATTN_CP_SIZE,
             "--enable-prefill-cp",
             "--cp-strategy",
-            "zigzag",
+            "interleave",
             "--disaggregation-mode",
             "prefill",
             "--disaggregation-transfer-backend",
@@ -281,7 +281,7 @@ class _NpuPdSmokeBase:
         if cls.USE_LAYOUT:
             prefill_args += [
                 "--cp-kv-layout",
-                "zigzag-sharded-padded",
+                "interleave-sharded-padded",
             ]
         cls.process_prefill = popen_launch_pd_server(
             cls.model,
@@ -358,7 +358,7 @@ class _NpuPdSmokeBase:
 
     @staticmethod
     def _long_prompt(target_tokens: int = 8000, variant: int = 0) -> str:
-        """A long synthetic text so the zigzag stripe path actually engages.
+        """A long synthetic text so the interleave stripe path actually engages.
 
         variant 选不同主题段落：5 条请求内容完全不同，用于判别 layout 轮
         的退化输出是"页复用读到上一次请求的 KV 残留"（换内容后恢复）
@@ -615,7 +615,7 @@ class _NpuPdSmokeBase:
 
 
 class TestNpuPdLayoutBaseline(_NpuPdSmokeBase, CustomTestCase):
-    """baseline：zigzag CP，但 KV 全量存（不加 --cp-kv-layout）。
+    """baseline：interleave CP，但 KV 全量存（不加 --cp-kv-layout）。
 
     [Test Category] Functional
     [Test Target] PD prefill + mooncake KV transfer (no cp-kv-layout)
@@ -625,10 +625,10 @@ class TestNpuPdLayoutBaseline(_NpuPdSmokeBase, CustomTestCase):
 
 
 class TestNpuPdLayoutSharded(_NpuPdSmokeBase, CustomTestCase):
-    """layout：--cp-kv-layout zigzag-sharded-padded（KV 按 CP 分片存储）。
+    """layout：--cp-kv-layout interleave-sharded-padded（KV 按 CP 分片存储）。
 
     [Test Category] Functional
-    [Test Target] --cp-kv-layout zigzag-sharded-padded / PD prefill + mooncake
+    [Test Target] --cp-kv-layout interleave-sharded-padded / PD prefill + mooncake
     """
 
     USE_LAYOUT = True
