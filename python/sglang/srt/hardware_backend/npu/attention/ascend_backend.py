@@ -2391,7 +2391,13 @@ class AscendAttnBackend(AttentionBackend):
                 k_cache, v_cache, layer, forward_batch, cp_strategy
             )
 
-        def _fia_cp_attn(q_chunk, cu_seqlens_q_cp, cache_seqlens_cp, max_seqlen_q_cp):
+        def _fia_cp_attn(
+            q_chunk,
+            cu_seqlens_q_cp,
+            cache_seqlens_cp,
+            max_seqlen_q_cp,
+            row_req_ids=None,
+        ):
             # The strategy passes cu_seqlens_q (with a leading 0) and plain KV
             # lengths as int32 tensors; FIA wants cumulative query lengths
             # (no leading 0) and KV lengths as Python lists.
@@ -2405,6 +2411,10 @@ class AscendAttnBackend(AttentionBackend):
                     -1, self.page_size, layer.tp_v_head_num * layer.v_head_dim
                 )
                 block_table = self.forward_metadata.block_tables
+            if row_req_ids is not None:
+                # Interleave CP: one query row per group, each group reading
+                # its own request's pages, so duplicate the per-request rows.
+                block_table = block_table[row_req_ids]
             attn_out = fused_infer_attention_score(
                 query=q_chunk.contiguous(),
                 key=k_cache_paged,

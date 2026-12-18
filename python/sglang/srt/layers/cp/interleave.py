@@ -48,10 +48,12 @@ from sglang.srt.layers.dp_attention import (
     attn_cp_all_gather_into_tensor,
     is_allocation_symmetric,
 )
+from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+from sglang.srt.model_executor.forward_context import get_kv_layers
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import attention_backends, get_parallel
 
 
 def attn_cp_interleave_gather(hidden_states: torch.Tensor):
@@ -83,6 +85,14 @@ class InterleaveContextParallelMetadata(BaseContextParallelMetadata):
     # Only sequence-dependent graph segments use this capacity. Eager cache
     # operations and gathers must continue using total_seq_lens (live tokens).
     graph_num_tokens: Optional[int] = None
+    # Dense (non-DSA) per-row attention geometry: every local query row is
+    # its own group, whose KV length is the row's absolute end position
+    # (prefix offset + extend position + 1). Built lazily by
+    # ``InterleaveCPStrategy._per_row_attention_geometry``.
+    row_cu_seqlens_q: Optional[torch.Tensor] = None
+    row_kv_lens: Optional[torch.Tensor] = None
+    # The request whose block-table row each per-row group reads.
+    row_req_ids: Optional[torch.Tensor] = None
 
 
 def is_interleave_extend(forward_batch):
@@ -163,6 +173,7 @@ def cp_sequence_to_interleave_order(hidden_states, forward_batch, gathered_rows)
 class InterleaveCPStrategy(ContextParallelStrategy):
     name = "interleave"
     kind = ContextParallelStrategyKind.INTERLEAVE
+    _prefill_backend_supported: Optional[bool] = None
 
     def moe_num_token_non_padded(self, forward_batch):
         """Mask physical CP padding before the dispatch/combine all-to-alls.
@@ -355,7 +366,29 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         return gathered.index_select(0, gather_indices)
 
     def get_supported_attention_backend(self):
-        return [CPAttentionBackendKind.DSA]
+        return [CPAttentionBackendKind.DSA, CPAttentionBackendKind.FLASH_ATTENTION]
+
+    def _prefill_backend_supports_cp(self) -> bool:
+        """Whether the prefill attention backend can run interleave CP.
+
+        Interleave CP serves the DSA backend (GPU sparse attention) and, on
+        Ascend, the FIA dense prefill path's per-row groups. FlashInfer has
+        no interleave support, so a FlashInfer prefill backend keeps the
+        batch off CP. The answer is fixed for the process, so it is cached.
+        """
+        if self._prefill_backend_supported is not None:
+            return self._prefill_backend_supported
+        try:
+            prefill_backend, _ = attention_backends()
+            backend_kind = CPAttentionBackendKind.from_string(prefill_backend)
+        except ValueError:
+            # Unpublished config, or a backend with no CP kind.
+            self._prefill_backend_supported = True
+            return True
+        self._prefill_backend_supported = (
+            backend_kind != CPAttentionBackendKind.FLASHINFER
+        )
+        return self._prefill_backend_supported
 
     def materialize_full_indexer_k_cache(self, key: Any, forward_batch) -> Any:
         return self.gather_kv_cache(
@@ -371,9 +404,97 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         attention_backend: CPAttentionBackendKind = CPAttentionBackendKind.FLASH_ATTENTION,
         **kwargs,
     ) -> Any:
-        # No-op: run_attention is the FlashAttention/zigzag dispatch hook.
-        # Interleave serves the DSA backend, which runs attention itself.
-        return None
+        """Dispatch CP attention using the selected backend convention.
+
+        DSA runs attention itself (the former no-op contract). The dense
+        FLASH_ATTENTION convention uses per-row query groups: see
+        ``_per_row_attention_geometry``.
+        """
+        if attention_backend == CPAttentionBackendKind.DSA:
+            return None
+        assert attention_backend == CPAttentionBackendKind.FLASH_ATTENTION, (
+            f"{self.name} CP does not support {attention_backend=}"
+        )
+        metadata = forward_batch.attn_cp_metadata
+        queries = q if isinstance(q, tuple) else (q,)
+        n_logical = metadata.per_rank_logical_token[
+            self.cp_rank
+        ] if metadata.per_rank_logical_token is not None else queries[0].shape[0]
+        geometry = self._per_row_attention_geometry(forward_batch, queries[0].device)
+        q_live = tuple(t[:n_logical] for t in queries)
+        result = attn_fn(
+            q_live if isinstance(q, tuple) else q_live[0],
+            geometry.row_cu_seqlens_q,
+            geometry.row_kv_lens,
+            1,
+            geometry.row_req_ids,
+        )
+        pad_size = queries[0].shape[0] - n_logical
+        assert pad_size >= 0
+        if pad_size > 0:
+            result = torch.cat(
+                [result, result.new_zeros(pad_size, *result.shape[1:])], dim=0
+            )
+        return result
+
+    def _per_row_attention_geometry(self, forward_batch, device):
+        """Per-row query geometry for the dense FLASH_ATTENTION convention.
+
+        This rank's queries are interleaved (every ``cp_size``-th token of
+        the flattened extend batch), so no causal query block sits at the
+        end of its visible KV and the standard causal formula would mask
+        the wrong rows. Instead every query row forms its own group whose
+        KV length is the row's absolute end position (prefix offset +
+        extend position + 1) — the same per-row convention the DSA backend
+        uses for its sharded ``seqlens_expanded``. The backend closure
+        duplicates each request's block-table row per query row
+        (``row_req_ids``). Cached on the forward's metadata.
+        """
+        metadata = forward_batch.attn_cp_metadata
+        if metadata.row_cu_seqlens_q is not None:
+            return metadata
+        extend_lens = [int(x) for x in forward_batch.extend_seq_lens_cpu]
+        seq_lens = [int(x) for x in forward_batch.seq_lens_cpu]
+        assert len(extend_lens) == len(seq_lens) and sum(extend_lens) == int(
+            metadata.total_seq_lens
+        ), (
+            f"{self.name}: per-row geometry needs the extend lens to sum to "
+            f"the batch's live tokens ({sum(extend_lens)} != "
+            f"{metadata.total_seq_lens})"
+        )
+        # Per-position absolute KV end and owning request, in flattened
+        # logical extend order; shard both exactly like the Q rows.
+        kv_ends = torch.cat(
+            [
+                torch.arange(
+                    seq_lens[i] - extend_lens[i] + 1,
+                    seq_lens[i] + 1,
+                    dtype=torch.int64,
+                    device=device,
+                )
+                for i in range(len(extend_lens))
+            ]
+        )
+        req_ids = torch.repeat_interleave(
+            torch.arange(len(extend_lens), device=device),
+            torch.tensor(extend_lens, device=device),
+        )
+        metadata.row_kv_lens = self.shard_local_tokens(kv_ends).to(torch.int32)
+        metadata.row_req_ids = self.shard_local_tokens(req_ids)
+        n = int(metadata.row_kv_lens.shape[0])
+        expected = (
+            metadata.per_rank_logical_token[self.cp_rank]
+            if metadata.per_rank_logical_token is not None
+            else None
+        )
+        assert expected is None or n == expected, (
+            f"{self.name}: per-row group count {n} disagrees with the "
+            f"metadata's local logical rows {expected}"
+        )
+        metadata.row_cu_seqlens_q = torch.arange(
+            0, n + 1, dtype=torch.int32, device=device
+        )
+        return metadata
 
     def all_gather_dsa_trtllm_fp8_kv(self, forward_batch, k: Any, k_rope: Any) -> Any:
         kv_lora_rank = k.shape[-1]
@@ -394,8 +515,19 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         v: Any = None,
         window_locs: Optional[Any] = None,
     ) -> Any:
-        raise NotImplementedError(
-            f"{self.name} strategy does not support dense K/V materialization"
+        k_dim = k.shape[-1]
+        v_dim = v.shape[-1]
+        kv_cache = torch.cat([k, v], dim=-1).contiguous()
+        key_cache_full, value_cache_full = self.gather_kv_cache(
+            kv_cache, forward_batch
+        ).split([k_dim, v_dim], dim=-1)
+        get_kv_layers().layer(layer.layer_id).store(
+            layer,
+            KVWriteLoc.for_layer(forward_batch, layer, window_locs=window_locs),
+            key_cache_full.contiguous(),
+            value_cache_full.contiguous(),
+            layer.k_scale,
+            layer.v_scale,
         )
 
     def materialize_full_mla_kv(

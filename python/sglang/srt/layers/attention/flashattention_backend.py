@@ -2344,8 +2344,17 @@ class FlashAttentionBackend(AttentionBackend):
             if cp_active:
 
                 def _fa_cp_attn(
-                    q_chunk, cu_seqlens_q_cp, cache_seqlens_cp, max_seqlen_q_cp
+                    q_chunk, cu_seqlens_q_cp, cache_seqlens_cp, max_seqlen_q_cp,
+                    row_req_ids=None,
                 ):
+                    if row_req_ids is not None:
+                        # Interleave CP needs a per-row paged KV table, which
+                        # this path does not build; use the DSA backend or a
+                        # zigzag strategy instead.
+                        raise NotImplementedError(
+                            "The FlashAttention CP path does not support "
+                            "interleave CP's per-row query groups."
+                        )
                     return self.flash_attn_with_kvcache(
                         q=q_chunk,
                         k_cache=key_cache,
