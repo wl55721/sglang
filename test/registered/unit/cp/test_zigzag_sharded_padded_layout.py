@@ -439,6 +439,15 @@ class TestShardedModelGating(CustomTestCase):
         if arch == "mla":
             attention_arch = AttentionArch.MLA
             hf_config = SimpleNamespace(architectures=["Qwen3ForCausalLM"])
+        elif arch == "ml4":
+            # Mistral Large 4 is a DSA-family arch (index_topk driven) whose
+            # KV-sharing layers read another layer's cache.
+            attention_arch = AttentionArch.MLA
+            hf_config = SimpleNamespace(
+                architectures=["MistralLarge4ForCausalLM"], index_topk=2048
+            )
+            if index_kpool is not None:
+                hf_config.index_kpool = index_kpool
         elif arch == "dsa":
             attention_arch = AttentionArch.MLA
             hf_config = SimpleNamespace(
@@ -522,6 +531,15 @@ class TestShardedModelGating(CustomTestCase):
         with patch.object(parallel_hook, "get_platform", lambda: fake_npu):
             with self.assertRaises(ValueError):
                 self._handle("dsa", index_kpool=4)
+
+    def test_npu_ml4_dsa_model_is_rejected(self):
+        # Mistral Large 4's KV-sharing layers read another layer's cache, so
+        # it stays out of the sharded layout even at kpool=1 (mirrors the
+        # --enable-dsa-cache-layer-split refusal in the model file).
+        fake_npu = SimpleNamespace(is_npu=True, is_hip=False)
+        with patch.object(parallel_hook, "get_platform", lambda: fake_npu):
+            with self.assertRaises(ValueError):
+                self._handle("ml4")
 
     def test_layer_split_is_rejected(self):
         cfg = SimpleNamespace(

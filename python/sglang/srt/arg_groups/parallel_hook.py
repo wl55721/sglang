@@ -147,6 +147,7 @@ def handle_context_parallelism(server_args: Any):
                 AttentionArch,
                 get_dsa_index_kpool,
                 is_deepseek_dsa,
+                is_mistral_large_4,
                 uses_compressed_kv_attention,
             )
             from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
@@ -155,8 +156,17 @@ def handle_context_parallelism(server_args: Any):
             if dsa_model and get_platform().is_npu:
                 # The Ascend sparse prefill path (forward_sparse + the NPU
                 # indexer) rebuilds the full view per layer, so the sharded
-                # layout is allowed. Kpool-compressed DSA models need their
-                # own index-page algebra and stay out for now.
+                # layout is allowed. Mistral Large 4's KV-sharing layers read
+                # another layer's cache, which the per-layer stripe rebuild
+                # cannot serve; kpool-compressed DSA models need their own
+                # index-page algebra and stay out for now.
+                if is_mistral_large_4(hf_config):
+                    raise ValueError(
+                        f"--cp-kv-layout {cfg.cp_kv_layout} does not support "
+                        "Mistral Large 4: its KV-sharing layers read another "
+                        "layer's cache, which the sharded per-layer rebuild "
+                        "cannot serve."
+                    )
                 if get_dsa_index_kpool(hf_config) != 1:
                     raise ValueError(
                         f"--cp-kv-layout {cfg.cp_kv_layout} does not support "
