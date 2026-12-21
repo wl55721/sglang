@@ -256,8 +256,16 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         device = getattr(getattr(forward_batch, "input_ids", None), "device", None)
         if device is None:
             device = torch.device("cpu")
+        start = self.cp_rank
+        end = int(num_tokens)
+        if start >= end:
+            # num_tokens may be smaller than cp_rank on short batches
+            # (e.g. a 1-token disagg prefill batch with cp_size=8), which
+            # would otherwise raise "upper bound and larger bound
+            # inconsistent with step sign" from torch.arange.
+            return torch.empty(0, dtype=torch.long, device=device)
         return torch.arange(
-            self.cp_rank, int(num_tokens), self.cp_size, device=device, dtype=torch.long
+            start, end, self.cp_size, device=device, dtype=torch.long
         )
 
     def shard_local_tokens(self, input_: Any) -> Any:
