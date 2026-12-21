@@ -2118,6 +2118,12 @@ class AscendAttnBackend(AttentionBackend):
                 return table.new_empty((0, *table.shape[1:]))
             return table.index_select(0, local_batch_ids)
 
+        # The sharded gather-read paths rebuild the full-sequence view from the
+        # request-level page table, while the per-token rewrite below serves
+        # the sparse operators. Keep both before the rewrite (same convention
+        # as dsv4_cp_full_fields).
+        fm.dsa_cp_full_block_tables = fm.block_tables
+        fm.dsa_cp_local_batch_ids = local_batch_ids
         fm.block_tables = _select_rows(fm.block_tables)
 
         local_t = int(local_positions.shape[0])
@@ -2331,7 +2337,13 @@ class AscendAttnBackend(AttentionBackend):
         p = self.page_size
         c = cp_strategy.cp_size
         rank = cp_strategy.cp_rank
-        bt = self.forward_metadata.block_tables
+        fm = self.forward_metadata
+        # prepare_dsa_cp_metadata rewrites fm.block_tables into per-token rows
+        # for the sparse operators; the stripe math below needs the original
+        # request-level table (one row per request, matching seq_lens).
+        bt = getattr(fm, "dsa_cp_full_block_tables", None)
+        if bt is None:
+            bt = fm.block_tables
         bs, width = bt.shape
         device = bt.device
 
@@ -2398,7 +2410,13 @@ class AscendAttnBackend(AttentionBackend):
         p = self.page_size
         c = cp_strategy.cp_size
         rank = cp_strategy.cp_rank
-        bt = self.forward_metadata.block_tables
+        fm = self.forward_metadata
+        # prepare_dsa_cp_metadata rewrites fm.block_tables into per-token rows
+        # for the sparse operators; the stripe math below needs the original
+        # request-level table (one row per request, matching seq_lens).
+        bt = getattr(fm, "dsa_cp_full_block_tables", None)
+        if bt is None:
+            bt = fm.block_tables
         bs, width = bt.shape
         device = bt.device
 
@@ -2425,10 +2443,13 @@ class AscendAttnBackend(AttentionBackend):
 
         gathered = []
         cp_group = get_parallel().attn_cp_group
-        for lcl in local:
+        for b, lcl in zip(blocks, local):
             g = torch.empty(c * lcl.numel(), dtype=lcl.dtype, device=lcl.device)
             cp_group.all_gather_into_tensor(g, lcl.reshape(-1))
-            gathered.append(g.view(c * bs * max_slots, p, *lcl.shape[2:]))
+            # lcl.shape[2:] already contains p; the per-block head dims are
+            # b.shape[2:], so the gathered view must use b.shape[2:] to avoid
+            # a duplicated p (size * p) mismatch.
+            gathered.append(g.view(c * bs * max_slots, p, *b.shape[2:]))
 
         cols = torch.arange(width, device=device)
         rows = torch.arange(bs, device=device)
@@ -2438,6 +2459,12 @@ class AscendAttnBackend(AttentionBackend):
         new_bt = torch.where(
             cols[None, :] < pages[:, None], pos, torch.zeros_like(pos)
         ).to(bt.dtype)
+        # The sparse operators under CP consume per-token table rows (the
+        # non-sharded path hands them prepare's per-token rewrite), so expand
+        # the request-level remap to those same rows before returning.
+        batch_ids = getattr(fm, "dsa_cp_local_batch_ids", None)
+        if batch_ids is not None:
+            new_bt = new_bt.index_select(0, batch_ids)
 
         while len(gathered) < 2:
             gathered.append(None)
