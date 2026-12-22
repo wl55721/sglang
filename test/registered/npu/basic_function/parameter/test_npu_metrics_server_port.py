@@ -14,7 +14,7 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_npu_ci(est_time=400, suite="full-test-1-npu-a3", nightly=True)
+register_npu_ci(est_time=500, suite="full-test-1-npu-a3", nightly=True)
 
 
 class TestMetricsServerPort(CustomTestCase):
@@ -59,6 +59,23 @@ class TestMetricsServerPort(CustomTestCase):
                 terminate_and_kill_process_tree(process)
             except Exception:
                 pass
+
+    def test_baseline_metrics_on_main_port(self):
+        # Baseline: with --enable-metrics only, /metrics stays mounted on the
+        # main port. This contrasts with test_dedicated_metrics_port where
+        # --metrics-server-port moves the route to the dedicated port.
+        process = self._launch(self.BASE_ARGS + ["--enable-metrics"])
+        try:
+            resp = requests.get(f"{DEFAULT_URL_FOR_TEST}/metrics", timeout=30)
+            self.assertEqual(resp.status_code, 200)
+            self.assertIn("sglang:", resp.text)
+
+            self.assertEqual(
+                requests.head(f"{DEFAULT_URL_FOR_TEST}/metrics", timeout=30).status_code,
+                200,
+            )
+        finally:
+            self._shutdown(process)
 
     def test_dedicated_metrics_port(self):
         # Verify /metrics moves to the dedicated port and inference still works
@@ -115,8 +132,16 @@ class TestMetricsServerPort(CustomTestCase):
         # Verify an occupied --metrics-server-port aborts launch before model load
         out_log_path = "./test_npu_metrics_server_port_out.txt"
         err_log_path = "./test_npu_metrics_server_port_err.txt"
+        # SO_REUSEADDR + listen(): a listening holder is what a real port
+        # conflict looks like. SO_REUSEADDR lets this bind succeed over the
+        # TIME_WAIT connections left by test_dedicated_metrics_port (same
+        # port), while the listening state still makes the server's
+        # reserve_metrics_socket fail with EADDRINUSE (SO_REUSEPORT required
+        # to share a listening port), keeping the fail-fast assertion intact.
         blocker = socket.socket()
+        blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         blocker.bind(("127.0.0.1", self.METRICS_PORT))
+        blocker.listen(1)
         try:
             out_log_file = open(out_log_path, "w+", encoding="utf-8")
             err_log_file = open(err_log_path, "w+", encoding="utf-8")
