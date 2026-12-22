@@ -26,7 +26,7 @@ import torch
 import torch_npu  # noqa: F401
 
 from sglang.srt.platforms import current_platform
-from sglang.srt.utils import is_npu, terminate_and_kill_process_tree
+from sglang.srt.utils import is_npu
 from sglang.srt.weight_cache.protocol import get_ready_path, get_socket_path
 from sglang.test.ascend.test_ascend_utils import QWEN3_0_6B_WEIGHTS_PATH
 from sglang.test.ci.ci_register import register_npu_ci
@@ -35,6 +35,7 @@ from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     popen_launch_server,
+    terminate_and_kill_process_tree,
 )
 
 register_npu_ci(est_time=600, suite="nightly-test-2-npu-a3", nightly=True)
