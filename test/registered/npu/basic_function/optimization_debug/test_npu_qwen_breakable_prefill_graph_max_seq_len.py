@@ -17,7 +17,9 @@ on Ascend is not yet validated by this repo's CI.
 
 Boundary math with --chunked-prefill-size 128 + --cuda-graph-bs-prefill 128
 + limit 384: a long request walks chunk contexts 128, 256, 384 (exact
-boundary, replay), 512, 640 (eager fallback) within a single request.
+boundary, replay), 512, 640 (eager fallback) within a single request.  The
+prompt lengths are measured through the server's /tokenize endpoint (not
+guessed), so the assertions hold regardless of tokenizer drift.
 """
 
 import unittest
@@ -116,36 +118,67 @@ class TestNPUQwenBreakablePrefillGraphMaxSeqLen(CustomTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()["text"]
 
+    def _token_count(self, prompt: str) -> int:
+        """Measure the prompt with the server tokenizer.  ``/generate`` wraps
+        the text in the chat template (~20-40 extra tokens), so the boundary
+        assertions below keep a margin on both sides of the 384 limit."""
+        response = requests.post(
+            f"{self.base_url}/tokenize",
+            json={"model": MODEL_PATH, "prompt": prompt},
+            timeout=120,
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        return len(response.json()["tokens"])
+
+    def _prompt_with_tokens(self, min_tokens: int, max_tokens: int) -> str:
+        """Grow ``repeats`` until the measured prompt lands in
+        [min_tokens, max_tokens]; asserts the range is reachable."""
+        for repeats in range(1, 300):
+            prompt = build_prompt(repeats, needles=True)
+            n = self._token_count(prompt)
+            if min_tokens <= n <= max_tokens:
+                return prompt
+        raise AssertionError(
+            f"cannot build a prompt with {min_tokens}..{max_tokens} tokens"
+        )
+
     def test_server_info_reports_max_seq_len_prefill(self):
         """The resolved server args echo the parameter under test."""
         info = requests.get(f"{self.base_url}/server_info", timeout=60).json()
         self.assertEqual(info["cuda_graph_max_seq_len_prefill"], MAX_SEQ_LEN_PREFILL)
 
     def test_short_prompt_single_chunk(self):
-        """A short request stays under the limit on every chunk and must
+        """A short request stays well under the limit on every chunk and must
         answer without crashing the server."""
-        output = self._generate(build_prompt(repeats=4, needles=False))
+        prompt = build_prompt(repeats=4, needles=False)
+        self.assertLess(self._token_count(prompt), MAX_SEQ_LEN_PREFILL - 100)
+        output = self._generate(prompt)
         self.assertTrue(output.strip(), "empty output for the short prompt")
 
     def test_boundary_prompt_within_limit(self):
-        """A near-limit request replays on every chunk and must still recall
-        both codes."""
-        output = self._generate(build_prompt(repeats=12, needles=True))
+        """A near-limit request (measured <= limit, chat-template margin
+        aside) replays on every chunk and must still recall both codes."""
+        prompt = self._prompt_with_tokens(250, MAX_SEQ_LEN_PREFILL - 80)
+        output = self._generate(prompt)
         self.assertIn(CODE_HEAD, output)
         self.assertIn(CODE_TAIL, output)
 
     def test_cross_boundary_prompt_mixed_paths(self):
-        """A long request crosses the limit mid-request: the first chunks
-        replay the graph while the tail chunks run eager.  Both codes must be
-        recalled through the mixed replay/eager path."""
-        output = self._generate(build_prompt(repeats=22, needles=True))
+        """A long request (measured >= 640 tokens, so the chat-template
+        overhead cannot keep it under the limit) crosses the 384 limit
+        mid-request: the first chunks replay the graph while the tail chunks
+        run eager.  Both codes must be recalled through the mixed
+        replay/eager path."""
+        prompt = self._prompt_with_tokens(640, 10_000)
+        self.assertGreater(self._token_count(prompt), MAX_SEQ_LEN_PREFILL)
+        output = self._generate(prompt)
         self.assertIn(CODE_HEAD, output)
         self.assertIn(CODE_TAIL, output)
 
     def test_greedy_determinism_across_boundary(self):
         """Repeating the cross-boundary request with greedy sampling must be
         byte-identical despite chunks taking different paths."""
-        prompt = build_prompt(repeats=22, needles=True)
+        prompt = self._prompt_with_tokens(640, 10_000)
         self.assertEqual(self._generate(prompt), self._generate(prompt))
 
 
