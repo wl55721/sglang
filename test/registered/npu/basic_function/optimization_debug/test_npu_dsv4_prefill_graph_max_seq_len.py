@@ -13,7 +13,8 @@ parameter end to end by stepping one long chunked-prefill request across the
 boundary and asserting output correctness on both sides plus greedy
 determinism.
 
-Boundary math with ``--chunked-prefill-size 128`` +
+Boundary math: ``--chunked-prefill-size 512`` (DP attention divides by
+``--attn-dp-size 4``, leaving each rank a 128-token chunk) +
 ``--cuda-graph-bs-prefill 128`` + limit 384: a ~640-token request walks chunk
 contexts 128, 256, 384 (exact boundary, replay), 512, 640 (eager fallback)
 within a single request.
@@ -99,7 +100,10 @@ SERVER_ARGS = [
     "--max-running-requests",
     32,
     "--chunked-prefill-size",
-    128,
+    # DP attention divides this by --attn-dp-size (4), so 512 leaves each DP
+    # rank a 128-token chunk: page_size stays 128-aligned and every chunk
+    # still matches the single 128-token prefill bucket.
+    512,
     "--max-prefill-tokens",
     131072,
     "--cuda-graph-bs-decode",
