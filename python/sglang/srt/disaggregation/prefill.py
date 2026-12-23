@@ -1832,6 +1832,7 @@ class SchedulerDisaggregationPrefillMixin:
             kv_mgr = getattr(req.disagg_kv_sender, "kv_mgr", None)
             if kv_mgr and getattr(kv_mgr, "is_dummy_cp_rank", False):
                 continue
+            req.time_stats.log_prefill_kv_transfer_segments(req.rid)
             metrics = req.time_stats.compute_and_observe_kv_transfer_metrics(
                 req.disagg_kv_sender.get_transfer_metric()
             )

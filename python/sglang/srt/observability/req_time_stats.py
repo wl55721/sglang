@@ -1077,6 +1077,31 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
 
         return result if result else None
 
+    def log_prefill_kv_transfer_segments(self, rid: str):
+        """Prefill-side KV transfer segment observation: the per-rank gaps of
+        the same rid across ranks expose the straggler rank directly, and the
+        forward segment isolates prefill compute (the layout-mode TTFT suspect)
+        from the transfer window. Segments sum to total except the small
+        bootstrap-done -> wait-queue gap."""
+        if not (
+            self.prefill_bootstrap_queue_entry_time > 0
+            and self.bootstrap_done_time > 0
+            and self.wait_queue_entry_time > 0
+            and self.forward_entry_time > 0
+            and self.prefill_transfer_queue_entry_time > 0
+            and self.prefill_kv_transfer_finish_time > 0
+        ):
+            return
+        logger.info(
+            f"prefill KV sent, rid: {rid}, "
+            f"bootstrap: {(self.bootstrap_done_time - self.prefill_bootstrap_queue_entry_time) * 1000:.1f} ms, "
+            f"queue wait: {(self.forward_entry_time - self.wait_queue_entry_time) * 1000:.1f} ms, "
+            f"forward: {(self.prefill_transfer_queue_entry_time - self.forward_entry_time) * 1000:.1f} ms, "
+            f"send wait (queue entry -> all chunks done): "
+            f"{(self.prefill_kv_transfer_finish_time - self.prefill_transfer_queue_entry_time) * 1000:.1f} ms, "
+            f"total: {(self.prefill_kv_transfer_finish_time - self.prefill_bootstrap_queue_entry_time) * 1000:.1f} ms"
+        )
+
     def set_quick_finish_time(self, ts=None):
         ts = ts or time.perf_counter()
         self.set_completion_time(ts)
