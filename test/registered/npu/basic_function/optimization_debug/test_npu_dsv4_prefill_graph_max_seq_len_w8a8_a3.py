@@ -8,9 +8,9 @@ the flag folds into ``cuda_graph_config[Phase.PREFILL].max_seq_len`` and gates
 replaying the captured breakable prefill graph.
 
 The server config mirrors the A3 W8A8 accuracy profile (TP16 + attn-dp 16)
-minus DSPARK; the draft worker is unrelated to the prefill graph.  DP attention
-divides --chunked-prefill-size by --attn-dp-size, so 2048 / 16 leaves each rank
-a 128-token chunk (page_size aligned and equal to the single prefill bucket).
+including DSPARK.  DP attention divides --chunked-prefill-size by
+--attn-dp-size, so 2048 / 16 leaves each rank a 128-token chunk (page_size
+aligned and equal to the single prefill bucket).
 
 Boundary math with --cuda-graph-bs-prefill 128 + limit 384: a long request
 walks chunk contexts 128, 256, 384 (exact boundary, replay), 512, 640 (eager
@@ -40,8 +40,9 @@ SERVER_URL = "http://127.0.0.1:23335"
 SERVER_LAUNCH_TIMEOUT = 3600
 
 # The A3 W8A8 16P accuracy profile (test_npu_deepseek_v4_flash_w8a8_8p_gpqa.py)
-# minus DSPARK (the draft worker runs eager and is unrelated to the prefill
-# graph).
+# kept intact, including DSPARK: on A3 the breakable prefill-graph replay path
+# is only validated with the speculative profile, and dropping DSPARK hits a
+# SparseFlashMlaMetadata AICPU "kernel param invalid" on replay.
 SERVER_ENVS = {
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
     "STREAMS_PER_DEVICE": "32",
@@ -54,6 +55,7 @@ SERVER_ENVS = {
     # skip gpu branch
     "SGLANG_OPT_FP8_WO_A_GEMM": "0",
     "SGLANG_OPT_USE_OVERLAP_STORE_CACHE": "False",
+    "FORCE_DRAFT_MODEL_NON_QUANT": "1",
     "SGLANG_DSV4_FP4_EXPERTS": "False",
     "SGLANG_OPT_FUSE_WQA_WKV": "0",
     "SGLANG_OPT_BF16_FP32_GEMM_ALGO": "torch",
@@ -61,6 +63,8 @@ SERVER_ENVS = {
     "SGLANG_OPT_USE_TILELANG_MHC_PRE": "False",
     "SGLANG_OPT_DEEPGEMM_HC_PRENORM": "False",
     "SGLANG_OPT_USE_TILELANG_MHC_POST": "False",
+    # DSPARK
+    "SGLANG_RAGGED_VERIFY_MODE": "static",
     # mtp / deepep
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
     "DEEP_NORMAL_MODE_USE_INT8_QUANT": "1",
@@ -119,6 +123,19 @@ SERVER_ARGS = [
     # chunks of the same request fall back to eager.
     "--cuda-graph-max-seq-len-prefill",
     384,
+    # DSPARK speculative decoding kept as in the validated A3 accuracy profile.
+    "--speculative-algorithm",
+    "DSPARK",
+    "--speculative-draft-model-path",
+    DEEPSEEK_V4_FLASH_0731_W8A8_MODEL_PATH,
+    "--speculative-draft-model-quantization",
+    "modelslim",
+    "--speculative-draft-attention-backend",
+    "ascend",
+    "--speculative-num-draft-tokens",
+    7,
+    "--speculative-dspark-block-size",
+    6,
     "--cuda-graph-bs-decode",
     1,
     2,
