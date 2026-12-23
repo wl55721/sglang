@@ -3706,7 +3706,23 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
 
         decode_req.kv_receiver.clear()
         decode_req.kv_receiver = None
-        decode_req.req.time_stats.set_wait_queue_entry_time()
+        ts = decode_req.req.time_stats
+        ts.set_wait_queue_entry_time()
+        # Decode-side KV receive-completion observation: the per-rank gaps of
+        # the same rid across 8 CP ranks expose the straggler rank directly.
+        # recv wait = decode_transfer_queue_entry_time -> wait_queue_entry_time,
+        # i.e. the fan-in sync wait for all 8 interleaved shards (layout mode's
+        # main TTFT suspect). Segments sum to total even when bootstrap_done_time
+        # is unset (then bootstrap segment goes negative, which is harmless).
+        if ts.decode_transfer_queue_entry_time > 0 and ts.decode_prealloc_queue_entry_time > 0:
+            logger.info(
+                f"decode KV received, rid: {decode_req.req.rid}, "
+                f"bootstrap: {(ts.bootstrap_done_time - ts.decode_prealloc_queue_entry_time) * 1000:.1f} ms, "
+                f"prealloc wait: {(ts.decode_transfer_queue_entry_time - ts.bootstrap_done_time) * 1000:.1f} ms, "
+                f"recv wait (queue entry -> all chunks done): "
+                f"{(ts.wait_queue_entry_time - ts.decode_transfer_queue_entry_time) * 1000:.1f} ms, "
+                f"total: {(ts.wait_queue_entry_time - ts.decode_prealloc_queue_entry_time) * 1000:.1f} ms"
+            )
         return
 
     def _pollers(self) -> list:
