@@ -44,6 +44,7 @@ from sglang.srt.layers.cp.base import (
     get_cp_strategy,
 )
 from sglang.srt.layers.cp.padding import pad_local_rows
+from sglang.srt.layers.dcp.comm import _dcp_comm_span, _dcp_host_span
 from sglang.srt.layers.dp_attention import (
     attn_cp_all_gather_into_tensor,
     is_allocation_symmetric,
@@ -336,42 +337,45 @@ class InterleaveCPStrategy(ContextParallelStrategy):
 
         # Equal shards already have the collective shape. Avoid a zero fill
         # and D2D staging copy before launching the attention KV collective.
-        if local_logical_len == physical_rank_len and x.is_contiguous():
-            padded_x = x[:physical_rank_len]
-        else:
-            padded_x = x.new_zeros((physical_rank_len, *x.shape[1:]))
-            padded_x[:local_logical_len] = x[:local_logical_len]
+        with _dcp_host_span("cp_gather_pad"):
+            if local_logical_len == physical_rank_len and x.is_contiguous():
+                padded_x = x[:physical_rank_len]
+            else:
+                padded_x = x.new_zeros((physical_rank_len, *x.shape[1:]))
+                padded_x[:local_logical_len] = x[:local_logical_len]
 
         with use_symmetric_memory(
             get_parallel().attn_cp_group, disabled=not is_allocation_symmetric()
         ):
             gathered = x.new_empty((self.cp_size * physical_rank_len, *x.shape[1:]))
-        attn_cp_all_gather_into_tensor(gathered, padded_x.contiguous())
+        with _dcp_comm_span("cp_gather_comm"):
+            attn_cp_all_gather_into_tensor(gathered, padded_x.contiguous())
 
-        if metadata.gather_index is not None:
-            return gathered.index_select(0, metadata.gather_index)
+        with _dcp_host_span("cp_gather_reorder"):
+            if metadata.gather_index is not None:
+                return gathered.index_select(0, metadata.gather_index)
 
-        # Equal per-rank lengths: one interleave copy restores the original
-        # token order; cheaper than the index_select fallback below.
-        actual = metadata.per_rank_actual_token
-        if total_tokens == self.cp_size * physical_rank_len and all(
-            int(n) == physical_rank_len for n in actual
-        ):
-            if _use_interleave_rows(gathered):
-                from sglang.kernels.ops.memory.interleave_rows import interleave_rows
+            # Equal per-rank lengths: one interleave copy restores the original
+            # token order; cheaper than the index_select fallback below.
+            actual = metadata.per_rank_actual_token
+            if total_tokens == self.cp_size * physical_rank_len and all(
+                int(n) == physical_rank_len for n in actual
+            ):
+                if _use_interleave_rows(gathered):
+                    from sglang.kernels.ops.memory.interleave_rows import interleave_rows
 
-                return interleave_rows(gathered, self.cp_size, total_tokens)
-            return (
-                gathered.view(self.cp_size, physical_rank_len, *x.shape[1:])
-                .transpose(0, 1)
-                .reshape(total_tokens, *x.shape[1:])
-            )
+                    return interleave_rows(gathered, self.cp_size, total_tokens)
+                return (
+                    gathered.view(self.cp_size, physical_rank_len, *x.shape[1:])
+                    .transpose(0, 1)
+                    .reshape(total_tokens, *x.shape[1:])
+                )
 
-        flat_indices = torch.arange(total_tokens, device=x.device)
-        gather_indices = (
-            flat_indices % self.cp_size
-        ) * physical_rank_len + flat_indices // self.cp_size
-        return gathered.index_select(0, gather_indices)
+            flat_indices = torch.arange(total_tokens, device=x.device)
+            gather_indices = (
+                flat_indices % self.cp_size
+            ) * physical_rank_len + flat_indices // self.cp_size
+            return gathered.index_select(0, gather_indices)
 
     def get_supported_attention_backend(self):
         return [CPAttentionBackendKind.DSA, CPAttentionBackendKind.FLASH_ATTENTION]

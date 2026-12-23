@@ -42,6 +42,7 @@ import torch
 from sglang.srt.layers.cp.base import ContextParallelStrategyKind
 from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
 from sglang.srt.layers.cp.sharded_storage import owned_write_rows
+from sglang.srt.layers.dcp.comm import _dcp_comm_span
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_context import get_kv_layers
 
@@ -112,12 +113,17 @@ class InterleaveShardedPaddedCPStrategy(InterleaveCPStrategy):
         kv_lora_rank = k_nope.shape[-1]
         latent = torch.cat([k_nope, k_rope], dim=-1).contiguous()
         latent_full = self.gather_kv_cache(latent, forward_batch)
-        gather_idx, rows = owned_write_rows(self, forward_batch)
-        latent_owned = latent_full[gather_idx]
-        get_kv_layers().layer(layer.layer_id).store_mla(
-            layer,
-            KVWriteLoc(rows, physical=True),
-            latent_owned[..., :kv_lora_rank].contiguous(),
-            latent_owned[..., kv_lora_rank:].contiguous(),
-        )
+        # Layout-only write side vs the parent strategy: owned-row selection,
+        # the physical-row gather out of the full view, and the pool store. A
+        # device-event span so these kernels land in the breakdown instead of
+        # hiding inside "attention compute".
+        with _dcp_comm_span("cp_sharded_write"):
+            gather_idx, rows = owned_write_rows(self, forward_batch)
+            latent_owned = latent_full[gather_idx]
+            get_kv_layers().layer(layer.layer_id).store_mla(
+                layer,
+                KVWriteLoc(rows, physical=True),
+                latent_owned[..., :kv_lora_rank].contiguous(),
+                latent_owned[..., kv_lora_rank:].contiguous(),
+            )
         return latent_full[..., :kv_lora_rank], latent_full[..., kv_lora_rank:]
