@@ -2865,6 +2865,12 @@ class Envs:
     # kernels/ops/attention/dcp_push_combine.py.
     SGLANG_ENABLE_DCP_PUSH_COMBINE = EnvBool(True)
     SGLANG_DCP_PUSH_COMBINE_MAX_ROWS = EnvInt(_k31_gb_best(1536, 1024))
+    # Debug breakdown of the per-layer DCP collective cost inside a forward
+    # batch: host (enqueue) spans for the gather/merge prep paths and device
+    # event windows for the all-gather / all-to-all calls themselves. One log
+    # line per batch at the next batch's metadata init. See
+    # srt/layers/dcp/comm.py rotate_dcp_comm_timing.
+    SGLANG_DEBUG_DCP_COMM_TIMING = EnvBool(False)
     # Keep K3's post-MoE residual stream token-sharded between consecutive
     # SP-MoE layers. The next attention-residual aggregation and snapshot
     # bank write run on the local shard, then only the normalized attention

@@ -22,6 +22,8 @@ PR #25090 vs #14194):
 
 import itertools
 import logging
+import time
+from contextlib import contextmanager
 from typing import Optional
 
 import torch
@@ -39,6 +41,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
 from sglang.srt.distributed.parallel_state import GroupCoordinator
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.device import is_fi_a2a_supported, is_npu
@@ -50,6 +53,100 @@ _is_npu = is_npu()
 
 if _is_npu:
     from sgl_kernel_npu.operators.attention import attention_update
+
+
+_EventType = torch.npu.Event if _is_npu else torch.cuda.Event
+
+
+class _DcpCommTiming:
+    """One forward batch's DCP collective cost breakdown (debug).
+
+    Host spans time the CPU/launch side of the gather and merge helpers: the
+    padding and reorg loops enqueue asynchronously, so their wall time is
+    overhead, not device work. Comm spans bracket the collective call with
+    device events, because HCCL/NCCL enqueue asynchronously and the cross-rank
+    rendezvous wait only shows up on the device timeline. The events are
+    completed and read once at flush.
+    """
+
+    def __init__(self, tag: str):
+        self.tag = tag
+        self.host_spans = {}  # name -> [count, total_seconds]
+        self.comm_spans = {}  # name -> [count, [(start_event, end_event)]]
+
+    def add_host(self, name: str, seconds: float) -> None:
+        entry = self.host_spans.setdefault(name, [0, 0.0])
+        entry[0] += 1
+        entry[1] += seconds
+
+    @contextmanager
+    def comm_span(self, name: str):
+        start = _EventType(enable_timing=True)
+        start.record()
+        try:
+            yield
+        finally:
+            end = _EventType(enable_timing=True)
+            end.record()
+            entry = self.comm_spans.setdefault(name, [0, []])
+            entry[0] += 1
+            entry[1].append((start, end))
+
+    def flush(self) -> None:
+        if not self.host_spans and not self.comm_spans:
+            return
+        parts = [
+            f"{name}: n={count}, {total * 1000:.1f} ms (host)"
+            for name, (count, total) in self.host_spans.items()
+        ]
+        for name, (count, pairs) in self.comm_spans.items():
+            total_ms = 0.0
+            for start, end in pairs:
+                end.synchronize()
+                total_ms += start.elapsed_time(end)
+            parts.append(f"{name}: n={count}, {total_ms:.1f} ms (device)")
+        logger.info(f"DCP comm timing [{self.tag}]: " + ", ".join(parts))
+
+
+_dcp_comm_timing: Optional[_DcpCommTiming] = None
+
+
+def rotate_dcp_comm_timing(tag: str) -> None:
+    """Log the finished batch's DCP comm breakdown and open a fresh window
+    tagged for the batch about to run. Call once per forward batch, at the
+    attention backend's metadata init."""
+    global _dcp_comm_timing
+    finished = _dcp_comm_timing
+    _dcp_comm_timing = (
+        _DcpCommTiming(tag) if envs.SGLANG_DEBUG_DCP_COMM_TIMING.get() else None
+    )
+    if finished is not None:
+        finished.flush()
+
+
+@contextmanager
+def _dcp_host_span(name: str):
+    """Time the host-side (enqueue) cost of a DCP helper when a timing window
+    is open."""
+    if _dcp_comm_timing is None:
+        yield
+        return
+    start = time.perf_counter()
+    try:
+        yield
+    finally:
+        _dcp_comm_timing.add_host(name, time.perf_counter() - start)
+
+
+@contextmanager
+def _dcp_comm_span(name: str):
+    """Time a DCP collective on the device timeline when a timing window is
+    open."""
+    if _dcp_comm_timing is None:
+        yield
+        return
+    with _dcp_comm_timing.comm_span(name):
+        yield
 
 
 def _ag_lse(cp_attn_lse: torch.Tensor, cp_group: GroupCoordinator) -> torch.Tensor:
@@ -145,22 +242,29 @@ def cp_lse_ag_out_rs_mla_npu(
     batch_size, total_heads, head_dim = cp_attn_out.shape
     world_size = cp_group.world_size
     local_heads = total_heads // world_size
-    packed = torch.cat([cp_attn_out.float(), cp_attn_lse.float().unsqueeze(-1)], dim=-1)
-    packed = packed.permute(1, 2, 0).contiguous()
-    gathered = torch.empty_like(packed)
-    cp_group.all_to_all_single(gathered, packed)
+    with _dcp_host_span("a2a_lse_pack"):
+        packed = torch.cat(
+            [cp_attn_out.float(), cp_attn_lse.float().unsqueeze(-1)], dim=-1
+        )
+        packed = packed.permute(1, 2, 0).contiguous()
+        gathered = torch.empty_like(packed)
+    with _dcp_comm_span("a2a_lse_comm"):
+        cp_group.all_to_all_single(gathered, packed)
     # all_to_all_single splits the leading head dimension. After the exchange,
     # the heads are grouped by source rank inside every token. Move that source
     # rank in front before flattening tokens and local heads for the update op.
-    gathered = gathered.permute(2, 0, 1).contiguous()
-    gathered = (
-        gathered.view(batch_size, world_size, local_heads, head_dim + 1)
-        .permute(1, 0, 2, 3)
-        .contiguous()
-        .view(world_size, batch_size * local_heads, head_dim + 1)
-    )
-    out_flat, lse_flat = torch.split(gathered, [head_dim, 1], dim=-1)
-    merged, _ = attention_update(lse_flat.squeeze(-1).unbind(0), out_flat.unbind(0), 0)
+    with _dcp_host_span("a2a_lse_merge"):
+        gathered = gathered.permute(2, 0, 1).contiguous()
+        gathered = (
+            gathered.view(batch_size, world_size, local_heads, head_dim + 1)
+            .permute(1, 0, 2, 3)
+            .contiguous()
+            .view(world_size, batch_size * local_heads, head_dim + 1)
+        )
+        out_flat, lse_flat = torch.split(gathered, [head_dim, 1], dim=-1)
+        merged, _ = attention_update(
+            lse_flat.squeeze(-1).unbind(0), out_flat.unbind(0), 0
+        )
     return merged.view(batch_size, local_heads, head_dim).to(cp_attn_out.dtype)
 
 
@@ -418,42 +522,49 @@ def all_gather_kv_cache_for_dcp(
     )
     local_kv_lens_cu[1:] = torch.cumsum(local_kv_lens, dim=0)
 
-    padded_kv_cache_arr = []
-    prefix_kv_cache = torch.cat([prefix_kv_a, prefix_k_pe], dim=-1)
-    for req_idx in range(len(prefix_kv_lens_cpu)):
-        padded_tensor = prefix_kv_cache.new_empty(
-            (padded_lens[req_idx].item(),) + prefix_kv_cache.size()[1:]
-        )
-        padded_tensor[
-            left_pads[req_idx] : left_pads[req_idx] + local_kv_lens[req_idx]
-        ] = prefix_kv_cache[local_kv_lens_cu[req_idx] : local_kv_lens_cu[req_idx + 1]]
-        padded_kv_cache_arr.append(padded_tensor)
+    with _dcp_host_span("ag_kv_pad"):
+        padded_kv_cache_arr = []
+        prefix_kv_cache = torch.cat([prefix_kv_a, prefix_k_pe], dim=-1)
+        for req_idx in range(len(prefix_kv_lens_cpu)):
+            padded_tensor = prefix_kv_cache.new_empty(
+                (padded_lens[req_idx].item(),) + prefix_kv_cache.size()[1:]
+            )
+            padded_tensor[
+                left_pads[req_idx] : left_pads[req_idx] + local_kv_lens[req_idx]
+            ] = prefix_kv_cache[
+                local_kv_lens_cu[req_idx] : local_kv_lens_cu[req_idx + 1]
+            ]
+            padded_kv_cache_arr.append(padded_tensor)
 
-    padded_kv_cache = torch.cat(padded_kv_cache_arr, dim=0)
+        padded_kv_cache = torch.cat(padded_kv_cache_arr, dim=0)
 
-    if interleave_size == 1:
-        gatherd_kv_cache = _all_gather_dcp_kv_cache(padded_kv_cache)
-    else:
-        gathered_pages = _all_gather_dcp_kv_cache(
-            padded_kv_cache.reshape(-1, interleave_size, *padded_kv_cache.shape[1:])
-        )
-        gatherd_kv_cache = gathered_pages.flatten(0, 1)
+    with _dcp_comm_span("ag_kv_comm"):
+        if interleave_size == 1:
+            gatherd_kv_cache = _all_gather_dcp_kv_cache(padded_kv_cache)
+        else:
+            gathered_pages = _all_gather_dcp_kv_cache(
+                padded_kv_cache.reshape(
+                    -1, interleave_size, *padded_kv_cache.shape[1:]
+                )
+            )
+            gatherd_kv_cache = gathered_pages.flatten(0, 1)
 
     # 2. re-org kv cache to query orders
-    padded_lens_cu = torch.zeros(
-        len(prefix_kv_lens_cpu) + 1,
-        dtype=torch.int32,
-    )
-    padded_lens_cu[1:] = torch.cumsum(padded_lens, dim=0)
-    kv_cache_tuple = ()
-    for req_idx in range(len(prefix_kv_lens_cpu)):
-        kv_cache_tuple += (
-            gatherd_kv_cache[
-                padded_lens_cu[req_idx] * dcp_world_size
-                + (prefix_starts_cpu[req_idx] % cycle_size) :
-            ][: prefix_kv_lens_cpu[req_idx]],
+    with _dcp_host_span("ag_kv_reorg"):
+        padded_lens_cu = torch.zeros(
+            len(prefix_kv_lens_cpu) + 1,
+            dtype=torch.int32,
         )
-    gatherd_kv_cache = torch.cat(kv_cache_tuple, dim=0)
+        padded_lens_cu[1:] = torch.cumsum(padded_lens, dim=0)
+        kv_cache_tuple = ()
+        for req_idx in range(len(prefix_kv_lens_cpu)):
+            kv_cache_tuple += (
+                gatherd_kv_cache[
+                    padded_lens_cu[req_idx] * dcp_world_size
+                    + (prefix_starts_cpu[req_idx] % cycle_size) :
+                ][: prefix_kv_lens_cpu[req_idx]],
+            )
+        gatherd_kv_cache = torch.cat(kv_cache_tuple, dim=0)
 
     return gatherd_kv_cache
 

@@ -69,7 +69,10 @@ from sglang.srt.layers.cp.base import (
     get_cp_strategy,
     is_cp_sharded_padded,
 )
-from sglang.srt.layers.dcp.comm import all_gather_kv_cache_for_dcp
+from sglang.srt.layers.dcp.comm import (
+    all_gather_kv_cache_for_dcp,
+    rotate_dcp_comm_timing,
+)
 from sglang.srt.layers.dcp.layout import get_dcp_chain_spec_lens, get_dcp_lens
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
@@ -833,6 +836,7 @@ class AscendAttnBackend(AttentionBackend):
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init the metadata for a forward pass."""
+        rotate_dcp_comm_timing(forward_batch.forward_mode.name)
         layout = self._get_ragged_verify_layout(forward_batch)
         if layout is not None:
             # A selected graph tier survives a later graph-admission failure.
