@@ -15,9 +15,11 @@ determinism.
 
 Boundary math: ``--chunked-prefill-size 512`` (DP attention divides by
 ``--attn-dp-size 4``, leaving each rank a 128-token chunk) +
-``--cuda-graph-bs-prefill 128`` + limit 384: a ~640-token request walks chunk
+``--cuda-graph-bs-prefill 128`` + limit 384: a long request walks chunk
 contexts 128, 256, 384 (exact boundary, replay), 512, 640 (eager fallback)
-within a single request.
+within a single request.  The prompt lengths are measured through the
+server's /tokenize endpoint (not guessed), so the assertions hold regardless
+of tokenizer drift.
 
 Requires DeepSeek-V4-Flash: NPU only supports the BREAKABLE prefill graph
 backend, implemented by ascend_dsv4_backend only.  Registered on the nightly
@@ -143,8 +145,9 @@ CODE_TAIL = "BRAVO-M4XP"
 
 
 def build_prompt(repeats: int, needles: bool) -> str:
-    """Build a prompt of roughly ``repeats * 20`` tokens with two secret
-    codes placed near the head and the tail when ``needles`` is set."""
+    """Build a prompt whose length is later measured by /tokenize; the
+    exact tokens per ``repeat`` are irrelevant.  Places two secret codes
+    near the head and the tail when ``needles`` is set."""
     parts = []
     if needles:
         parts.append(f"The first secret code is {CODE_HEAD}. Remember it.\n")
@@ -195,29 +198,60 @@ class TestNPUDsv4PrefillGraphMaxSeqLen(CustomTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()["choices"][0]["message"]["content"]
 
+    def _token_count(self, prompt: str) -> int:
+        """Measure the prompt with the server tokenizer.  ``/v1/chat/completions``
+        wraps the text in the chat template (~20-40 extra tokens), so the
+        boundary assertions below keep a margin on the replay side of 384."""
+        response = requests.post(
+            f"{self.base_url}/tokenize",
+            json={"model": DEEPSEEK_V4_FLASH_DEFAULT_MODEL_PATH, "prompt": prompt},
+            timeout=120,
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        return len(response.json()["tokens"])
+
+    def _prompt_with_tokens(self, min_tokens: int, max_tokens: int) -> str:
+        """Grow ``repeats`` until the measured prompt lands in
+        [min_tokens, max_tokens]; asserts the range is reachable."""
+        for repeats in range(1, 300):
+            prompt = build_prompt(repeats, needles=True)
+            n = self._token_count(prompt)
+            if min_tokens <= n <= max_tokens:
+                return prompt
+        raise AssertionError(
+            f"cannot build a prompt with {min_tokens}..{max_tokens} tokens"
+        )
+
     def test_server_info_reports_max_seq_len_prefill(self):
         """The resolved server args echo the parameter under test."""
         info = requests.get(f"{self.base_url}/server_info", timeout=60).json()
         self.assertEqual(info["cuda_graph_max_seq_len_prefill"], MAX_SEQ_LEN_PREFILL)
 
     def test_short_prompt_single_chunk(self):
-        """A ~128-token request stays under the limit on every chunk and must
+        """A short request stays well under the limit on every chunk and must
         answer through the replay path without crashing the server."""
-        output = self._generate(build_prompt(repeats=6, needles=False))
+        prompt = build_prompt(repeats=6, needles=False)
+        self.assertLess(self._token_count(prompt), MAX_SEQ_LEN_PREFILL - 100)
+        output = self._generate(prompt)
         self.assertTrue(output.strip(), "empty output for the short prompt")
 
     def test_boundary_prompt_within_limit(self):
-        """A ~384-token request hits the exact boundary chunk (context ==
-        max_seq_len replays) and must still recall both codes."""
-        output = self._generate(build_prompt(repeats=18, needles=True))
+        """A near-limit request (measured <= limit, chat-template margin
+        aside) replays on every chunk and must still recall both codes."""
+        prompt = self._prompt_with_tokens(250, MAX_SEQ_LEN_PREFILL - 80)
+        output = self._generate(prompt)
         self.assertIn(CODE_HEAD, output)
         self.assertIn(CODE_TAIL, output)
 
     def test_cross_boundary_prompt_mixed_paths(self):
-        """A ~640-token request crosses the limit mid-request: the first
-        chunks replay the graph while the tail chunks run eager.  Both codes
-        must be recalled through the mixed replay/eager path."""
-        output = self._generate(build_prompt(repeats=30, needles=True))
+        """A long request (measured >= 640 tokens, so the chat-template
+        overhead cannot keep it under the limit) crosses the 384 limit
+        mid-request: the first chunks replay the graph while the tail chunks
+        run eager.  Both codes must be recalled through the mixed
+        replay/eager path."""
+        prompt = self._prompt_with_tokens(640, 10_000)
+        self.assertGreater(self._token_count(prompt), MAX_SEQ_LEN_PREFILL)
+        output = self._generate(prompt)
         self.assertIn(CODE_HEAD, output)
         self.assertIn(CODE_TAIL, output)
 
@@ -225,7 +259,7 @@ class TestNPUDsv4PrefillGraphMaxSeqLen(CustomTestCase):
         """Run the cross-boundary request twice: both runs must recall both
         codes.  DSV4-Flash is a reasoning model whose greedy output is not
         byte-deterministic, so assert semantic recall instead of equality."""
-        prompt = build_prompt(repeats=30, needles=True)
+        prompt = self._prompt_with_tokens(640, 10_000)
         for _ in range(2):
             output = self._generate(prompt)
             self.assertIn(CODE_HEAD, output)
