@@ -139,22 +139,16 @@ CASES = [
         "env": {"SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "512"},
     },
     {
-        # Standalone low_latency mode routes prefill through the low-latency
-        # dispatch too, which requires per-rank tokens <= this param while the
-        # dispatcher init caps it at 1024 (< the 8192 prefill chunk), so the
-        # prefill scenario is infeasible; official usage is PD-decode only.
-        "name": "deepep-low-latency",
-        "scenarios": ["decode"],
-        "args": ["--moe-a2a-backend", "deepep", "--deepep-mode", "low_latency"],
-        "env": {"SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "64"},
-    },
-    {
         "name": "deepep-auto",
         "scenarios": ["decode", "prefill"],
         "args": ["--moe-a2a-backend", "deepep", "--deepep-mode", "auto"],
         # Auto prefill goes through the normal dispatch, so prefill is
         # unaffected by this value; decode low_latency batches (<= 64 tokens)
-        # fit in 512.
+        # fit in 512. Auto's decode phase IS low_latency dispatch, so a
+        # standalone low_latency case adds nothing: its request prefill phase
+        # also routes through low_latency dispatch, which requires per-rank
+        # tokens <= this param (capped at 1024 by the dispatcher init assert,
+        # far below the 8192 chunk) and makes it infeasible here.
         "env": {"SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "512"},
     },
     {
