@@ -183,7 +183,7 @@ def run_benchmark(base_url: str, scenario: str, output_jsonl: Path) -> dict:
         base_url.rsplit(":", 1)[1],
         "--output-file",
         str(output_jsonl),
-        *SCENARIOS[scenario],
+        *(str(a) for a in SCENARIOS[scenario]),
     ]
     proc = subprocess.run(bench_args, capture_output=True, text=True)
     if proc.returncode != 0:
