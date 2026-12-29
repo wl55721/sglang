@@ -63,9 +63,11 @@ COMMON_ENV = {
 }
 
 # Decode-sensitive scenario: TPOT dominated.
+# "random-ids" generates token ids offline (no ShareGPT download via HF hub,
+# which fails behind corporate proxies); seed keeps the workload deterministic.
 DECODE_BENCH_ARGS = [
     "--dataset-name",
-    "random",
+    "random-ids",
     "--random-input-len",
     128,
     "--random-output-len",
@@ -85,7 +87,7 @@ DECODE_BENCH_ARGS = [
 # Prefill-throughput scenario: TTFT dominated.
 PREFILL_BENCH_ARGS = [
     "--dataset-name",
-    "random",
+    "random-ids",
     "--random-input-len",
     4096,
     "--random-output-len",
