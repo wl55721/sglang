@@ -53,6 +53,10 @@ COMMON_SERVER_ARGS = [
     9000,
 ]
 
+# 8192 is consumed by fuseep only; every deepep case overrides it to <= 1024
+# because the DeepEP dispatcher base init asserts
+# num_max_dispatch_tokens_per_rank <= 1024 (internode_ll FINISHED_SUM_TAG,
+# deepep.py L651), which fires at server start for all deepep modes.
 COMMON_ENV = {
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
     "STREAMS_PER_DEVICE": "32",
@@ -130,16 +134,28 @@ CASES = [
         "name": "deepep-normal",
         "scenarios": ["decode", "prefill"],
         "args": ["--moe-a2a-backend", "deepep", "--deepep-mode", "normal"],
+        # Normal dispatch carries actual chunk tokens; the param is only used
+        # by TBO, so any value <= 1024 passes the dispatcher init assert.
+        "env": {"SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "512"},
     },
     {
+        # Standalone low_latency mode routes prefill through the low-latency
+        # dispatch too, which requires per-rank tokens <= this param while the
+        # dispatcher init caps it at 1024 (< the 8192 prefill chunk), so the
+        # prefill scenario is infeasible; official usage is PD-decode only.
         "name": "deepep-low-latency",
-        "scenarios": ["decode", "prefill"],
+        "scenarios": ["decode"],
         "args": ["--moe-a2a-backend", "deepep", "--deepep-mode", "low_latency"],
+        "env": {"SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "64"},
     },
     {
         "name": "deepep-auto",
         "scenarios": ["decode", "prefill"],
         "args": ["--moe-a2a-backend", "deepep", "--deepep-mode", "auto"],
+        # Auto prefill goes through the normal dispatch, so prefill is
+        # unaffected by this value; decode low_latency batches (<= 64 tokens)
+        # fit in 512.
+        "env": {"SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "512"},
     },
     {
         # fuseep only supports bf16 and defaults to mode 2 (dispatch_ffn_combine).
