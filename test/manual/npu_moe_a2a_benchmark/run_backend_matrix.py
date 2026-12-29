@@ -9,6 +9,14 @@ Usage (on an NPU machine, inside the sglang repo):
     python test/manual/npu_moe_a2a_benchmark/run_backend_matrix.py \
         --model <path-to-bf16-moe-model> --tp-size 8
 
+fuseep cases require a w8a8-int8 MoE checkpoint (ModelSlim / compressed-tensors;
+a bf16 checkpoint loads UnquantizedFusedMoEMethod, which never creates
+w13_weight_scale, and forward_fuseep crashes on the first forward). Run them
+in a separate pass:
+
+    python test/manual/npu_moe_a2a_benchmark/run_backend_matrix.py \
+        --model <w8a8-int8-moe-model> --cases fuseep-2 fuseep-1
+
 Re-aggregate existing result JSONs without launching servers:
 
     python test/manual/npu_moe_a2a_benchmark/run_backend_matrix.py --collect-only
@@ -114,6 +122,11 @@ SCENARIOS = {
 }
 
 CASES = [
+    # fuseep cases stay defined but are excluded from the default run: their
+    # weights are post-processed by NPUW8A8Int8MoEMethod, the only method with
+    # the fuseep hook, so forward_fuseep's layer.w13_weight_scale read needs a
+    # w8a8-int8 checkpoint (the fuseep-validated cyankiwi/MiniMax-M2-BF16).
+    # They cannot run with the bf16 model of the main pass.
     {
         "name": "ascend_ops",
         "scenarios": ["decode", "prefill"],
@@ -275,8 +288,9 @@ def main() -> None:
     parser.add_argument(
         "--cases",
         nargs="+",
-        default=[c["name"] for c in CASES],
-        help="Subset of cases to run (default: all)",
+        default=["ascend_ops", "deepep-normal", "deepep-auto"],
+        help="Subset of cases to run (default: non-fuseep cases; fuseep needs "
+        "a w8a8-int8 MoE checkpoint, see the CASES comment)",
     )
     parser.add_argument(
         "--collect-only",
