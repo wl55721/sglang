@@ -117,6 +117,12 @@ CASES = [
             "--moe-ascend-ops-config",
             '{"prefill": "alltoallv", "decode": "low_latency"}',
         ],
+        # MC2 decode pads the batch to this value and the kernel hard-limits
+        # xDim0(BS) to [1, 512] (aclnnMoeDistributeDispatchV4 tiling check),
+        # so the 8192 used by deepep/fuseep prefill would fail here. 64 covers
+        # --max-running-requests 64 with minimal padding; prefill (alltoallv)
+        # does not use it.
+        "env": {"SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "64"},
     },
     {
         "name": "deepep-normal",
